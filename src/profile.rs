@@ -1,4 +1,4 @@
-use crate::barcode::{extract, Layout, Rejection, MIN_BASE_QUALITY};
+use crate::barcode::{extract, Layout, Rejection, Whitelist, MIN_BASE_QUALITY};
 use crate::fastq::Fastq;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -108,7 +108,7 @@ fn detect(
     path: &Path,
     layout: Layout,
     settings: Settings,
-    white: &HashSet<u32>,
+    white: &Whitelist,
 ) -> Result<(Layout, usize, usize, usize)> {
     if layout != Layout::Auto {
         return Ok((layout, 0, 0, 0));
@@ -224,7 +224,7 @@ type ScanResult = Result<(FileStats, HashMap<u64, u64>, FileTiming)>;
 
 /// Scan one FASTQ file. Each file is independent, so parallel execution gives
 /// the same counts as a serial run (merging is integer addition).
-fn scan_file(job: &FileJob, settings: Settings, white: &HashSet<u32>) -> ScanResult {
+fn scan_file(job: &FileJob, settings: Settings, white: &Whitelist) -> ScanResult {
     let name = &job.name;
     let path = &job.path;
     let layout = job.layout;
@@ -329,7 +329,7 @@ fn absorb(
 pub fn build_all(
     libraries: Vec<LibrarySpec>,
     settings: Settings,
-    white: &HashSet<u32>,
+    white: &Whitelist,
     threads: usize,
 ) -> Result<(Vec<Profile>, BuildTimings)> {
     let build_started = Instant::now();

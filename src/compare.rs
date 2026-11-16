@@ -29,6 +29,65 @@ pub struct Pair {
     pub partial_sampling: bool,
     /// Quantity safeguard only, not a calibrated compatibility threshold.
     pub sufficient_shared_barcode_count: bool,
+    #[serde(default)]
+    pub random_baseline: Option<RandomBaseline>,
+}
+
+pub const TOTAL_BARCODE_COMBINATIONS: usize =
+    crate::barcode::WHITELIST_SEGMENTS * crate::barcode::WHITELIST_SEGMENTS; // 2,359,296
+
+/// Random uniform baseline under the null hypothesis of independent barcode allocation.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RandomBaseline {
+    pub total_combinations: usize,
+    pub expected_shared_barcodes: f64,
+    pub standard_deviation: f64,
+    pub z_score: Option<f64>,
+    pub fold_enrichment: Option<f64>,
+    pub minimum_shared_barcodes: usize,
+    pub maximum_shared_barcodes: usize,
+    pub maximum_fold_enrichment: f64,
+    pub overlap_is_deterministic: bool,
+}
+
+pub fn compute_random_baseline(
+    cdna_supported: usize,
+    oligo_supported: usize,
+    shared_barcodes: usize,
+) -> Option<RandomBaseline> {
+    let universe = TOTAL_BARCODE_COMBINATIONS;
+    if cdna_supported == 0
+        || oligo_supported == 0
+        || cdna_supported > universe
+        || oligo_supported > universe
+    {
+        return None;
+    }
+    let minimum_shared = (cdna_supported + oligo_supported).saturating_sub(universe);
+    let maximum_shared = cdna_supported.min(oligo_supported);
+    if shared_barcodes < minimum_shared || shared_barcodes > maximum_shared {
+        return None;
+    }
+    let total = TOTAL_BARCODE_COMBINATIONS as f64;
+    let k = cdna_supported as f64;
+    let n = oligo_supported as f64;
+    let expected = (k * n) / total;
+    let variance = (k * n * (total - k) * (total - n)) / (total * total * (total - 1.0));
+    let sd = variance.max(0.0).sqrt();
+    let fold_enrichment = (expected > 0.0).then(|| shared_barcodes as f64 / expected);
+    let z_score = (sd > 0.0).then(|| (shared_barcodes as f64 - expected) / sd);
+
+    Some(RandomBaseline {
+        total_combinations: TOTAL_BARCODE_COMBINATIONS,
+        expected_shared_barcodes: expected,
+        standard_deviation: sd,
+        z_score,
+        fold_enrichment,
+        minimum_shared_barcodes: minimum_shared,
+        maximum_shared_barcodes: maximum_shared,
+        maximum_fold_enrichment: maximum_shared as f64 / expected,
+        overlap_is_deterministic: minimum_shared == maximum_shared,
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -148,6 +207,7 @@ pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
             .any(|f| !f.input_fully_scanned),
         sufficient_barcode_count: cdna.counts.len() >= min_distinct
             && oligo.counts.len() >= min_distinct,
+        random_baseline: compute_random_baseline(cdna.counts.len(), oligo.counts.len(), shared),
     }
 }
 
@@ -163,19 +223,23 @@ pub struct Ranking {
     /// Descriptive leader, including weak or sampled evidence; not confirmation.
     pub abundance_candidate: Option<String>,
     pub overlap_candidate: Option<String>,
+    pub log_cosine_candidate: Option<String>,
     /// A tie containing the abundance leader is compatible (true), not unique support.
     pub overlap_agrees: Option<bool>,
     pub coverage_agrees: Option<bool>,
+    pub log_cosine_agrees: Option<bool>,
     pub diagnostic_warnings: Vec<&'static str>,
     pub coverage_margin: Option<f64>,
     /// Metrics with a non-tied candidate spread; descriptive for one candidate.
     pub informative_metrics: Vec<&'static str>,
     pub ranking_basis: &'static str,
     pub count_cosine_margin: Option<f64>,
+    pub count_cosine_ratio: Option<f64>,
     pub log_count_cosine_margin: Option<f64>,
     /// `<sample>/oligo` implied by the sample directory, when it exists.
     pub expected_candidate: Option<String>,
     pub expected_pair_assessment: &'static str,
+    pub random_baseline: Option<RandomBaseline>,
 }
 
 type Metric = (&'static str, fn(&Pair) -> f64);
@@ -198,6 +262,7 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
     ];
     let mut coverage_margin = None;
     let mut count_cosine_margin = None;
+    let mut count_cosine_ratio = None;
     let mut log_count_cosine_margin = None;
     let mut informative_metrics = Vec::new();
     for (name, value) in metrics {
@@ -216,6 +281,9 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
             let margin = Some(value(sorted[0]) - value(sorted[1]));
             if name == "count_cosine" {
                 count_cosine_margin = margin;
+                let top_val = value(sorted[0]);
+                let second_val = value(sorted[1]);
+                count_cosine_ratio = (second_val > 0.0).then(|| top_val / second_val);
             }
             if name == "log_count_cosine" {
                 log_count_cosine_margin = margin;
@@ -227,43 +295,49 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         orders.insert(name, sorted.iter().map(|p| p.oligo.clone()).collect());
         leaders.insert(name, tied);
     }
-    let abundance_metrics = ["count_cosine", "log_count_cosine"];
     let ranking_basis = if eligible.len() < 2 {
         "descriptive_only"
-    } else if abundance_metrics
-        .iter()
-        .all(|name| leaders[name].len() == eligible.len())
-    {
+    } else if leaders["count_cosine"].len() == eligible.len() {
         "no_discriminating_abundance_metrics"
     } else {
         "abundance_only"
     };
-    // Overlap and coverage remain diagnostics. They never vote on the winner.
-    let consensus: Vec<_> = eligible
-        .iter()
-        .filter(|p| {
-            abundance_metrics
-                .iter()
-                .all(|name| leaders[name].contains(&p.oligo))
-        })
-        .map(|p| p.oligo.clone())
-        .collect();
-    let abundance_candidate =
-        (eligible.len() >= 2 && consensus.len() == 1).then(|| consensus[0].clone());
+    // Primary decision: count_cosine (raw count cosine similarity).
+    // Log-count cosine, Jaccard, and read coverage are diagnostics.
+    let count_leaders = leaders["count_cosine"].clone();
+    let count_candidate =
+        (eligible.len() >= 2 && count_leaders.len() == 1).then(|| count_leaders[0].clone());
+    let abundance_candidate = count_candidate.clone();
     let overlap_candidate =
         (leaders["barcode_jaccard"].len() == 1).then(|| leaders["barcode_jaccard"][0].clone());
-    let overlap_agrees = abundance_candidate
+    let log_cosine_candidate =
+        (leaders["log_count_cosine"].len() == 1).then(|| leaders["log_count_cosine"][0].clone());
+
+    let overlap_agrees = count_candidate
         .as_ref()
         .map(|candidate| leaders["barcode_jaccard"].contains(candidate));
-    let coverage_agrees = abundance_candidate
+    let coverage_agrees = count_candidate
         .as_ref()
         .map(|candidate| leaders["cdna_read_coverage"].contains(candidate));
+    let log_cosine_agrees = count_candidate
+        .as_ref()
+        .map(|candidate| leaders["log_count_cosine"].contains(candidate));
+
     let mut diagnostic_warnings = Vec::new();
+    if log_cosine_agrees == Some(false) {
+        diagnostic_warnings.push("log_cosine_disagrees_with_count_cosine");
+    }
     if overlap_agrees == Some(false) {
         diagnostic_warnings.push("jaccard_disagrees_with_abundance");
     }
     if coverage_agrees == Some(false) {
         diagnostic_warnings.push("read_coverage_disagrees_with_abundance");
+    }
+    let single_baseline = (eligible.len() == 1)
+        .then(|| eligible[0].random_baseline)
+        .flatten();
+    if single_baseline.is_some_and(|baseline| baseline.overlap_is_deterministic) {
+        diagnostic_warnings.push("random_baseline_no_discrimination");
     }
     let status = if eligible.is_empty() {
         "insufficient_data"
@@ -271,22 +345,20 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         "no_shared_barcodes"
     } else if eligible.len() == 1 {
         "single_candidate_unresolved"
-    } else if consensus.is_empty() {
-        "conflicting_abundance_metrics"
-    } else if consensus.len() > 1 {
+    } else if count_leaders.len() > 1 {
         "tied_candidates"
     } else if !eligible
         .iter()
-        .any(|p| p.oligo == consensus[0] && p.sufficient_shared_barcode_count)
+        .any(|p| p.oligo == count_leaders[0] && p.sufficient_shared_barcode_count)
     {
         "insufficient_shared_barcodes"
     } else if eligible.iter().any(|p| p.partial_sampling) {
-        "abundance_agree_sampled_unconfirmed"
+        "cosine_preferred_sampled_unconfirmed"
     } else {
-        "abundance_agree_unvalidated"
+        "cosine_preferred_unvalidated"
     };
-    let preferred = if status == "abundance_agree_unvalidated" {
-        consensus.first().cloned()
+    let preferred = if status == "cosine_preferred_unvalidated" {
+        count_leaders.first().cloned()
     } else {
         None
     };
@@ -300,26 +372,40 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         (true, Some(_)) => "suspected_cross_sample_pairing",
         (true, None) => "unresolved",
     };
+    let ranking_baseline = preferred
+        .as_deref()
+        .or(abundance_candidate.as_deref())
+        .or_else(|| (eligible.len() == 1).then(|| eligible[0].oligo.as_str()))
+        .and_then(|oligo_name| {
+            eligible
+                .iter()
+                .find(|p| p.oligo == oligo_name)
+                .and_then(|p| p.random_baseline)
+        });
     Ranking {
         cdna: cdna_name.to_owned(),
         status,
         eligible_candidates: eligible.iter().map(|p| p.oligo.clone()).collect(),
         metric_orders: orders,
         metric_leaders: leaders,
-        consensus_leaders: consensus,
+        consensus_leaders: count_leaders,
         preferred_candidate: preferred,
         abundance_candidate,
         overlap_candidate,
+        log_cosine_candidate,
         overlap_agrees,
         coverage_agrees,
+        log_cosine_agrees,
         diagnostic_warnings,
         coverage_margin,
         informative_metrics,
         ranking_basis,
         count_cosine_margin,
+        count_cosine_ratio,
         log_count_cosine_margin,
         expected_candidate: expected_present.then_some(expected),
         expected_pair_assessment,
+        random_baseline: ranking_baseline,
     }
 }
 
@@ -399,7 +485,7 @@ mod tests {
         );
         let pairs = vec![compare(&c, &expected, 100), compare(&c, &broad, 100)];
         let result = rank(&c, &pairs);
-        assert_eq!(result.status, "abundance_agree_unvalidated");
+        assert_eq!(result.status, "cosine_preferred_unvalidated");
         assert_eq!(result.preferred_candidate.as_deref(), Some("expected"));
         assert_eq!(result.overlap_agrees, Some(true));
         assert_eq!(result.coverage_agrees, Some(false));
@@ -418,7 +504,7 @@ mod tests {
         let mut pairs = vec![compare(&c, &expected, 2), compare(&c, &wrong, 2)];
         pairs[0].partial_sampling = true;
         let result = rank(&c, &pairs);
-        assert_eq!(result.status, "abundance_agree_sampled_unconfirmed");
+        assert_eq!(result.status, "cosine_preferred_sampled_unconfirmed");
         assert!(result.preferred_candidate.is_none());
         assert_eq!(result.consensus_leaders, ["expected"]);
     }
@@ -486,7 +572,7 @@ mod tests {
                 assert!(ranked.preferred_candidate.is_none());
                 assert_eq!(ranked.expected_pair_assessment, "unresolved");
             } else {
-                assert_eq!(ranked.status, "abundance_agree_unvalidated");
+                assert_eq!(ranked.status, "cosine_preferred_unvalidated");
             }
             assert_eq!(rank(&c, &pairs[..1]).status, "single_candidate_unresolved");
         }
@@ -542,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_and_log_abundance_disagreement_remains_unresolved() {
+    fn raw_and_log_abundance_disagreement_selects_raw_and_warns() {
         let c = profile("S/cDNA", "S", CDNA_ROLE, &[(1, 100), (2, 10), (3, 1)]);
         let a = profile("S/oligo", "S", OLIGO_ROLE, &[(1, 1000), (2, 1), (3, 1)]);
         let b = profile("B/oligo", "B", OLIGO_ROLE, &[(1, 10), (2, 4), (3, 1)]);
@@ -550,8 +636,13 @@ mod tests {
         assert_eq!(ranking.ranking_basis, "abundance_only");
         assert_eq!(ranking.metric_leaders["count_cosine"], ["S/oligo"]);
         assert_eq!(ranking.metric_leaders["log_count_cosine"], ["B/oligo"]);
-        assert_eq!(ranking.status, "conflicting_abundance_metrics");
-        assert!(ranking.preferred_candidate.is_none());
+        assert_eq!(ranking.status, "cosine_preferred_unvalidated");
+        assert_eq!(ranking.preferred_candidate.as_deref(), Some("S/oligo"));
+        assert_eq!(ranking.log_cosine_agrees, Some(false));
+        assert_eq!(
+            ranking.diagnostic_warnings,
+            ["log_cosine_disagrees_with_count_cosine"]
+        );
     }
 
     #[test]
@@ -566,11 +657,13 @@ mod tests {
             let name = format!("{sample}/cDNA");
             let expected = format!("{sample}/oligo");
             let ranked = super::rank(&name, &sample, &pairs);
-            assert_eq!(ranked.status, "abundance_agree_unvalidated");
+            assert_eq!(ranked.status, "cosine_preferred_unvalidated");
             assert_eq!(
                 ranked.preferred_candidate.as_deref(),
                 Some(expected.as_str())
             );
+            assert_eq!(ranked.log_cosine_agrees, Some(true));
+            assert!(ranked.count_cosine_ratio.unwrap() > 3.0);
             assert_eq!(ranked.coverage_agrees, Some(true));
             assert_eq!(ranked.expected_pair_assessment, "expected_pair_supported");
             if [14, 16, 17, 18, 20, 21].contains(&suffix) {
@@ -641,5 +734,65 @@ mod tests {
         assert_eq!(pair.cdna_read_coverage, None);
         assert_eq!(pair.count_cosine, None);
         assert_eq!(rank(&empty, &[pair]).status, "insufficient_data");
+    }
+
+    #[test]
+    fn baseline_handles_high_occupancy_deterministic_and_invalid_sets() {
+        let n = TOTAL_BARCODE_COMBINATIONS;
+        let high = compute_random_baseline(n - 1000, 100_000, 100_000).unwrap();
+        assert!(high.maximum_fold_enrichment < 1.001);
+        assert!(high.fold_enrichment.unwrap() < 2.0);
+        assert!(!high.overlap_is_deterministic);
+        let full = compute_random_baseline(n, 100_000, 100_000).unwrap();
+        assert_eq!(full.minimum_shared_barcodes, 100_000);
+        assert_eq!(full.maximum_shared_barcodes, 100_000);
+        assert!(full.overlap_is_deterministic);
+        assert_eq!(full.standard_deviation, 0.0);
+        assert_eq!(full.z_score, None);
+        assert_eq!(full.fold_enrichment, Some(1.0));
+        assert_eq!(compute_random_baseline(100_000, n, 100_000), Some(full));
+        assert!(compute_random_baseline(n + 1, 100, 100).is_none());
+        assert!(compute_random_baseline(n, 100, 99).is_none());
+        assert!(compute_random_baseline(100, 100, 101).is_none());
+        let c = profile("c/cDNA", "c", CDNA_ROLE, &[(1, 3), (2, 3)]);
+        let o = profile("o/oligo", "o", OLIGO_ROLE, &[(1, 3), (2, 3)]);
+        let mut pair = compare(&c, &o, 1);
+        pair.random_baseline = Some(high);
+        assert!(rank(&c, &[pair]).diagnostic_warnings.is_empty());
+        let mut pair = compare(&c, &o, 1);
+        pair.random_baseline = Some(full);
+        let ranked = rank(&c, &[pair]);
+        assert_eq!(
+            ranked.diagnostic_warnings,
+            ["random_baseline_no_discrimination"]
+        );
+        assert_eq!(ranked.status, "single_candidate_unresolved");
+        assert!(ranked.preferred_candidate.is_none());
+    }
+
+    #[test]
+    fn random_baseline_computes_hypergeometric_expectation_and_enrichment() {
+        let baseline = compute_random_baseline(1000, 1000, 50).unwrap();
+        assert_eq!(baseline.total_combinations, 2_359_296);
+        assert!((baseline.expected_shared_barcodes - 0.423855).abs() < 1e-4);
+        assert!(baseline.standard_deviation > 0.0);
+        assert!(baseline.fold_enrichment.unwrap() > 100.0);
+        assert!(baseline.z_score.unwrap() > 50.0);
+
+        let empty = compute_random_baseline(0, 100, 0);
+        assert_eq!(empty, None);
+
+        // A single candidate remains unresolved; the baseline is descriptive.
+        let c = profile("c/cDNA", "c", CDNA_ROLE, &[(1, 3), (2, 3)]);
+        let o = profile("o/oligo", "o", OLIGO_ROLE, &[(3, 3), (4, 3)]);
+        let pair = compare(&c, &o, 1); // 0 shared barcodes
+        let ranked = rank(&c, &[pair]);
+        assert_eq!(ranked.status, "no_shared_barcodes");
+
+        let o_shared = profile("o/oligo", "o", OLIGO_ROLE, &[(1, 3)]); // 1 shared barcode, expected ~0
+        let pair_shared = compare(&c, &o_shared, 1);
+        let ranked_shared = rank(&c, &[pair_shared]);
+        assert_eq!(ranked_shared.status, "single_candidate_unresolved");
+        assert!(ranked_shared.random_baseline.is_some());
     }
 }

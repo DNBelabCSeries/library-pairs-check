@@ -125,7 +125,7 @@ fn all_reads_by_default_confirm_expected_and_swapped_pairings() {
         String::from_utf8_lossy(&result.stderr)
     );
     let report = report(&output);
-    assert_eq!(report["schema_version"], 7);
+    assert_eq!(report["schema_version"], 9);
     assert_eq!(report["settings"]["reads_per_file"], 0);
     assert_eq!(report["settings"]["min_support"], 3);
     let cdna_a = report["cdna"]
@@ -150,7 +150,7 @@ fn all_reads_by_default_confirm_expected_and_swapped_pairings() {
     );
     assert_eq!(
         pairing(&report, "SampleA")["status"],
-        "abundance_agree_unvalidated"
+        "cosine_preferred_unvalidated"
     );
     assert_eq!(
         pairing(&report, "SampleA")["assessment"],
@@ -745,6 +745,10 @@ fn saturated_sets_expose_abundance_evidence_and_tie_aware_tops() {
         "single_candidate_unresolved"
     );
     assert_eq!(single["pairs"][0]["log_count_cosine"], 1.0);
+    let baseline = &single["pairings"][0]["random_baseline"];
+    assert!(baseline["expected_shared_barcodes"].as_f64().unwrap() > 0.0);
+    assert!(baseline["fold_enrichment"].as_f64().unwrap() > 1000.0);
+    assert!(baseline["z_score"].as_f64().unwrap() > 100.0);
 }
 
 #[test]
@@ -769,9 +773,11 @@ fn coverage_disagreement_is_reported_without_vetoing_abundance() {
     assert!(result.status.success());
     let value = report(&output);
     let ranked = &value["rankings"][0];
-    assert_eq!(ranked["status"], "abundance_agree_unvalidated");
+    assert_eq!(ranked["status"], "cosine_preferred_unvalidated");
     assert_eq!(ranked["preferred_candidate"], "A/oligo");
     assert_eq!(ranked["abundance_candidate"], "A/oligo");
+    assert_eq!(ranked["log_cosine_agrees"], true);
+    assert!(ranked["count_cosine_ratio"].as_f64().unwrap() > 1.0);
     assert_eq!(ranked["coverage_agrees"], false);
     assert_eq!(ranked["overlap_agrees"], true);
     assert_eq!(

@@ -91,10 +91,26 @@ struct Pairing {
     assessment: &'static str,
     overlap_agrees: Option<bool>,
     coverage_agrees: Option<bool>,
+    log_cosine_agrees: Option<bool>,
     diagnostic_warnings: Vec<&'static str>,
     expected_pair_shared_barcodes: Option<usize>,
     best_cross_sample_oligo: Option<String>,
     best_cross_sample_shared_barcodes: Option<usize>,
+    random_baseline: Option<compare::RandomBaseline>,
+}
+
+fn format_baseline(baseline: Option<&compare::RandomBaseline>) -> String {
+    baseline.map_or_else(String::new, |b| {
+        let display = |value: Option<f64>| value.map_or("NA".to_owned(), |v| format!("{v:.3}"));
+        format!(
+            " [expected_pair_baseline: exp={:.1}, z={}, fold={}x, max_fold={:.3}x, variable={}]",
+            b.expected_shared_barcodes,
+            display(b.z_score),
+            display(b.fold_enrichment),
+            b.maximum_fold_enrichment,
+            !b.overlap_is_deterministic
+        )
+    })
 }
 
 fn run(args: Args) -> Result<()> {
@@ -233,10 +249,12 @@ fn run(args: Args) -> Result<()> {
                 assessment: ranking.expected_pair_assessment,
                 overlap_agrees: ranking.overlap_agrees,
                 coverage_agrees: ranking.coverage_agrees,
+                log_cosine_agrees: ranking.log_cosine_agrees,
                 diagnostic_warnings: ranking.diagnostic_warnings.clone(),
                 expected_pair_shared_barcodes: expected_pair.map(|p| p.shared_barcodes),
                 best_cross_sample_oligo: cross.map(|p| p.oligo.clone()),
                 best_cross_sample_shared_barcodes: cross.map(|p| p.shared_barcodes),
+                random_baseline: expected_pair.and_then(|p| p.random_baseline),
             }
         })
         .collect();
@@ -264,18 +282,19 @@ fn run(args: Args) -> Result<()> {
         files: build.files,
     };
     let report = Report {
-        schema_version: 7,
+        schema_version: 9,
         tool_version: env!("CARGO_PKG_VERSION"),
-        method: "exact_whitelisted_CB1_CB2_v7_abundance_decision_overlap_diagnostics",
+        method: "exact_whitelisted_CB1_CB2_v9_raw_cosine_saturation_aware_baseline",
         whitelist_segments: white.len(),
         settings,
         limitations: vec![
+            "Raw count cosine selects the relative candidate; log1p-count cosine, Jaccard, and read coverage are diagnostics. No calibrated same-sample decision or p-value.",
+            "Random uniform baseline assumes independent, uniform barcode selection from the 1536^2 combinations. It provides an explanatory null model for single-pair or technical evaluation, not a calibrated biological match probability.",
             "At least 100 shared supported barcodes are required before selecting a candidate; this quantity safeguard is not a calibrated match threshold.",
             "scan_wall_seconds includes merging and profile assembly; merge_seconds is an overlapping subset, not an additional stage.",
             "Raw and log1p-count cosine are correlated evidence, not independent validation; log cosine is not invariant to sequencing depth.",
             "Abundance tiers include all boundary ties; a flat count distribution has no high-abundance discrimination.",
             "Fully tied metrics do not distinguish candidates; ranking_basis and informative_metrics describe which metrics contribute.",
-            "Raw and log-count cosine jointly select the relative candidate; Jaccard and read coverage are diagnostics only. No calibrated same-sample decision or p-value.",
             "Only technical library compatibility can be assessed; donor identity is not established.",
             "Sample directory names only label the expected cDNA/oligo pair; they are not biological evidence.",
             "Whitelist barcodes are reused across experiments; high overlap alone is not proof.",
@@ -299,11 +318,23 @@ fn run(args: Args) -> Result<()> {
     writeln!(output)?;
     output.as_file().sync_all()?;
     output.persist(&args.output)?;
-    println!("cDNA\toligo\texpected_pair\tshared_barcodes\tcDNA_read_coverage\tbarcode_jaccard\tcount_cosine\tlog_count_cosine\tenough_barcodes");
+    println!("cDNA\toligo\texpected_pair\tshared_barcodes\tcDNA_read_coverage\tbarcode_jaccard\tcount_cosine\tlog_count_cosine\tenough_barcodes\texpected_random_shared\tfold_enrichment\tz_score");
     for pair in &report.pairs {
         let display = |v: Option<f64>| v.map(|n| format!("{n:.6}")).unwrap_or_else(|| "NA".into());
+        let (exp_rand, fold_enr, z_sc) = match &pair.random_baseline {
+            Some(b) => (
+                format!("{:.2}", b.expected_shared_barcodes),
+                b.fold_enrichment
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "NA".into()),
+                b.z_score
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "NA".into()),
+            ),
+            None => ("NA".into(), "NA".into(), "NA".into()),
+        };
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             pair.cdna,
             pair.oligo,
             pair.expected_pair,
@@ -313,19 +344,25 @@ fn run(args: Args) -> Result<()> {
             display(pair.count_cosine),
             display(pair.log_count_cosine),
             pair.sufficient_barcode_count,
+            exp_rand,
+            fold_enr,
+            z_sc,
         );
     }
     for pairing in &report.pairings {
+        let baseline_tag = format_baseline(pairing.random_baseline.as_ref());
         eprintln!(
-            "Pairing {}: expected={}, preferred={}, status={}, assessment={}, overlap_agrees={}, coverage_agrees={}, warnings={}",
+            "Pairing {}: expected={}, preferred={}, status={}, assessment={}, log_agrees={}, overlap_agrees={}, coverage_agrees={}, warnings={}{}",
             pairing.sample,
             pairing.expected_oligo,
             pairing.preferred_oligo.as_deref().unwrap_or("none"),
             pairing.status,
             pairing.assessment,
+            pairing.log_cosine_agrees.map_or("NA", |v| if v { "true" } else { "false" }),
             pairing.overlap_agrees.map_or("NA", |v| if v { "true" } else { "false" }),
             pairing.coverage_agrees.map_or("NA", |v| if v { "true" } else { "false" }),
-            if pairing.diagnostic_warnings.is_empty() { "none".to_owned() } else { pairing.diagnostic_warnings.join(",") }
+            if pairing.diagnostic_warnings.is_empty() { "none".to_owned() } else { pairing.diagnostic_warnings.join(",") },
+            baseline_tag,
         );
     }
     eprintln!(
@@ -362,5 +399,23 @@ fn main() {
     if let Err(error) = run(Args::parse()) {
         eprintln!("Error: {error:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    #[test]
+    fn baseline_summary_preserves_undefined_values() {
+        let full = crate::compare::compute_random_baseline(
+            crate::compare::TOTAL_BARCODE_COMBINATIONS,
+            100,
+            100,
+        )
+        .unwrap();
+        let output = super::format_baseline(Some(&full));
+        assert!(output.contains("z=NA"));
+        assert!(output.contains("fold=1.000x"));
+        assert!(output.contains("variable=false"));
+        assert!(super::format_baseline(None).is_empty());
     }
 }

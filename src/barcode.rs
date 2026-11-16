@@ -1,10 +1,64 @@
 use anyhow::{bail, Result};
 use clap::ValueEnum;
 use serde::Serialize;
-use std::collections::HashSet;
 
 /// Fixed minimum Phred+33 quality at every barcode base (Q20).
 pub const MIN_BASE_QUALITY: u8 = 20;
+pub const WHITELIST_SEGMENTS: usize = 1536;
+
+/// Number of possible 10-bp encodings: 4^10 = 1,048,576.
+pub const WHITELIST_CAPACITY: usize = 1 << 20;
+const WORDS: usize = WHITELIST_CAPACITY / 64; // 16,384
+
+/// 128 KiB bitset of valid 10-bp barcode segments.
+/// Direct indexed membership lookup avoids hashing; cache behavior depends on hardware.
+#[derive(Clone)]
+pub struct Whitelist {
+    bits: Box<[u64; WORDS]>,
+    count: usize,
+}
+
+impl Whitelist {
+    pub fn new() -> Self {
+        Self {
+            bits: vec![0u64; WORDS].into_boxed_slice().try_into().unwrap(),
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, key: u32) {
+        let idx = key as usize;
+        if idx < WHITELIST_CAPACITY {
+            let word = idx >> 6;
+            let bit = idx & 63;
+            if (self.bits[word] & (1u64 << bit)) == 0 {
+                self.bits[word] |= 1u64 << bit;
+                self.count += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, key: u32) -> bool {
+        let idx = key as usize;
+        if idx >= WHITELIST_CAPACITY {
+            return false;
+        }
+        (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+}
+
+impl Default for Whitelist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -39,16 +93,18 @@ pub fn encode(seq: &[u8]) -> Option<u32> {
     })
 }
 
-pub fn whitelist() -> Result<HashSet<u32>> {
-    let mut result = HashSet::new();
+pub fn whitelist() -> Result<Whitelist> {
+    let mut result = Whitelist::new();
     for line in include_str!("../assets/barcode_whitelist.txt").lines() {
         if line.len() != 10 {
             bail!("invalid bundled whitelist length");
         }
-        result.insert(
-            encode(line.as_bytes())
-                .ok_or_else(|| anyhow::anyhow!("invalid bundled whitelist sequence"))?,
-        );
+        let code = encode(line.as_bytes())
+            .ok_or_else(|| anyhow::anyhow!("invalid bundled whitelist sequence"))?;
+        result.insert(code);
+    }
+    if result.len() != WHITELIST_SEGMENTS {
+        bail!("bundled whitelist must contain {WHITELIST_SEGMENTS} distinct segments");
     }
     Ok(result)
 }
@@ -66,7 +122,7 @@ pub fn extract(
     qual: &[u8],
     layout: Layout,
     min_quality: u8,
-    whitelist: &HashSet<u32>,
+    whitelist: &Whitelist,
 ) -> Result<u64, Rejection> {
     let (a, b) = layout.offsets();
     if seq.len() < b + 10 {
@@ -81,7 +137,7 @@ pub fn extract(
     {
         return Err(Rejection::LowQuality);
     }
-    if !whitelist.contains(&left) || !whitelist.contains(&right) {
+    if !whitelist.contains(left) || !whitelist.contains(right) {
         return Err(Rejection::OutsideWhitelist);
     }
     Ok(((left as u64) << 20) | right as u64)
@@ -90,6 +146,30 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitset_matches_reference_for_the_entire_encoding_space() -> anyhow::Result<()> {
+        let white = whitelist()?;
+        let reference: std::collections::HashSet<_> =
+            include_str!("../assets/barcode_whitelist.txt")
+                .lines()
+                .map(|line| encode(line.as_bytes()).unwrap())
+                .collect();
+        assert_eq!(white.len(), WHITELIST_SEGMENTS);
+        for key in 0..WHITELIST_CAPACITY as u32 {
+            assert_eq!(white.contains(key), reference.contains(&key));
+        }
+        assert!(!white.contains(WHITELIST_CAPACITY as u32));
+        assert!(!white.contains(u32::MAX));
+        let mut edges = Whitelist::new();
+        for key in [0, 63, 64, WHITELIST_CAPACITY as u32 - 1] {
+            edges.insert(key);
+            edges.insert(key);
+            assert!(edges.contains(key));
+        }
+        assert_eq!(edges.len(), 4);
+        Ok(())
+    }
+
     #[test]
     fn layouts_agree_and_quality_and_n_are_rejected() -> anyhow::Result<()> {
         let white = whitelist()?;

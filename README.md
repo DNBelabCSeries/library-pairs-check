@@ -1,6 +1,6 @@
 # library-pair-check
 
-用于 **DNBelab C4 多样本 cDNA / oligo 原始 R1 FASTQ** 的 barcode 指纹配对检查，Rust v0.7。
+用于 **DNBelab C4 多样本 cDNA / oligo 原始 R1 FASTQ** 的 barcode 指纹配对检查，Rust v0.9。
 
 输入沿用 `dnbc4tools_py` 的 `--fastqs` 目录约定：每个样本一个目录，里面有 `cDNA/` 与 `oligo/` 两个 FASTQ 子目录。工具自动发现所有样本，把每个样本的 cDNA 与**同一样本及其它所有样本**的 oligo 交叉比较，检查目录约定的配对是否得到 barcode 证据支持，并给出疑似跨样本错配 / 样本交换的线索。**不能据此证明同一供者、同一生物学样本或同一批细胞，也没有经过真实数据校准的自动匹配阈值。**
 
@@ -56,7 +56,7 @@ cargo build --release --locked
   --output preview.json
 ```
 
-`--reads N` 会明显加快大文件的分析，但只读前缀：对记录顺序敏感，未读尾部不做 gzip 完整性 / FASTQ 解析检查；因为没读到 EOF，数量充足且两种 cosine 一致时排名状态会是 `abundance_agree_sampled_unconfirmed`，**不填充 `preferred_candidate`**（领先者仍可在 `rankings[].consensus_leaders` 查看）。`--reads 0` 与不传该参数等价。N 也不宜太小：内置要求每个 barcode 至少 3 条 reads、每库至少 100 个达标 barcode，N 只有几百条时会出现 `insufficient_data`，一般建议 N ≥ 1000。
+`--reads N` 会明显加快大文件的分析，但只读前缀：对记录顺序敏感，未读尾部不做 gzip 完整性 / FASTQ 解析检查；因为没读到 EOF，数量充足且存在明确领先候选时排名状态会是 `cosine_preferred_sampled_unconfirmed`，**不填充 `preferred_candidate`**（领先者仍可在 `rankings[].consensus_leaders` 查看）。`--reads 0` 与不传该参数等价。N 也不宜太小：内置要求每个 barcode 至少 3 条 reads、每库至少 100 个达标 barcode，N 只有几百条时会出现 `insufficient_data`，一般建议 N ≥ 1000。
 
 只有一对输入时，数量充足且有交集也会返回 `single_candidate_unresolved`；程序不会仅因唯一候选而确认配套。
 
@@ -157,29 +157,26 @@ Top 固定各取最多 10000 个 barcode，相同支持量按 barcode 编码排�
 
 ### 丰度决定候选，集合指标单独诊断
 
-只对两边各至少有 100 个达标 barcode 的组合排名；所有四个指标都保留各自的 `metric_orders` 和 `metric_leaders`，但只有 `count_cosine` 与 `log_count_cosine` 参与候选选择。`consensus_leaders` 是这两组领先集合的交集，差值 ≤1e-12 视为并列。两种 cosine 是相关证据，不能当作两项独立验证。
+只对两边各至少有 100 个达标 barcode 的组合排名；所有四个指标都保留各自的 `metric_orders` 和 `metric_leaders`。**候选选择由原始计数的 `count_cosine` 单独决定**，`log_count_cosine`、Jaccard 与 reads 覆盖率作为多尺度稳健性诊断。差值 ≤1e-12 视为并列。
 
-- `abundance_agree_unvalidated`：至少两个合格候选，两种 cosine 有唯一共同领先者，其共有达标 barcode 至少100，且所有合格候选完整扫描；填充 `preferred_candidate`，仍未校准。
-- `abundance_agree_sampled_unconfirmed`：同样有唯一丰度领先者、共有数量达标，但存在未完整扫描的合格候选；不填充优先候选。
-- `conflicting_abundance_metrics`：两种 cosine 没有共同领先候选，不选择。
-- `insufficient_shared_barcodes`：唯一丰度领先者的共有 barcode 不足100；数量保护，不是匹配阈值。
+- `cosine_preferred_unvalidated`：至少两个合格候选，`count_cosine` 有唯一领先者，其共有达标 barcode 至少 100，且所有合格候选完整扫描；填充 `preferred_candidate`，仍未校准。
+- `cosine_preferred_sampled_unconfirmed`：同样有唯一领先者、共有数量达标，但存在未完整扫描的合格候选；不填充优先候选。
+- `insufficient_shared_barcodes`：唯一领先者的共有 barcode 不足 100；数量保护，不是匹配阈值。
 - `tied_candidates`、`single_candidate_unresolved`、`insufficient_data`、`no_shared_barcodes` 保留原有边界。
 
-`abundance_candidate` 是至少两个合格候选时的唯一共同丰度领先者；弱交集或抽样时仍可作为描述性线索，不能替代 `preferred_candidate`。单候选时该字段为空。`overlap_candidate` 是 Jaccard 的唯一领先者，并列时为空。
+`abundance_candidate` 是至少两个合格候选时的唯一 `count_cosine` 领先者；弱交集或抽样时仍可作为描述性线索，不能替代 `preferred_candidate`。单候选时该字段为空。`overlap_candidate` 是 Jaccard 的唯一领先者，`log_cosine_candidate` 是对数余弦的唯一领先者。
 
-`overlap_agrees` / `coverage_agrees` 表示丰度领先者是否在 Jaccard / cDNA reads覆盖率的领先集合中。诊断指标并列且包含它时为 true，表示兼容，不代表唯一支持；没有唯一丰度领先者时为 null。诊断冲突写入 `diagnostic_warnings`：`jaccard_disagrees_with_abundance` / `read_coverage_disagrees_with_abundance`。这些字段同时出现在 `pairings[]` 和终端摘要中，Jaccard与覆盖率不否决丰度候选。
+`log_cosine_agrees` / `overlap_agrees` / `coverage_agrees` 表示丰度领先者是否在对应诊断指标的领先集合中。诊断指标并列且包含它时为 true，表示兼容；没有唯一领先者时为 null。诊断冲突写入 `diagnostic_warnings`：`log_cosine_disagrees_with_count_cosine` / `jaccard_disagrees_with_abundance` / `read_coverage_disagrees_with_abundance`。这些字段同时出现在 `pairings[]` 和终端摘要中，诊断指标不否决原始丰度候选。
 
-`informative_metrics` 继续描述四指标中哪些能区分候选，只有两种cosine决定选择；`ranking_basis` 为 `abundance_only`、`no_discriminating_abundance_metrics` 或 `descriptive_only`（少于两个合格候选）。`count_cosine_margin` / `log_count_cosine_margin` 是各自前两名差值；没有校准的最小差值阈值。`coverage_margin` 仅作诊断。
+`informative_metrics` 继续描述四指标中哪些能区分候选；`ranking_basis` 为 `abundance_only`、`no_discriminating_abundance_metrics` 或 `descriptive_only`。`count_cosine_margin` 为第一名与第二名差值，`count_cosine_ratio` 为相对优势倍数（$S_1 / S_2$）；`log_count_cosine_margin` 和 `coverage_margin` 仅作诊断。
 
-深测序时cDNA可能覆盖绝大部分barcode空间，Jaccard会受oligo集合大小影响。程序不按某个占用率阈值切换规则，始终分别报告丰度判断与集合诊断。barcode空间占用率不等于常规测序饱和度。
+深测序时 cDNA 可能覆盖绝大部分 barcode 空间，游离环境 RNA 会大幅抬高对数余弦的非对角背景。Raw count cosine 凭借二次加权天然具有抗环境底噪的优势，因此作为主判指标更稳健；同时对数与集合诊断继续监控离群点。
 
-log cosine不具备整体深度倍数缩放不变性；大量barcode存在且丰度平坦时，两种cosine都为1也不能确认配套。`count_effective_barcodes` 为 `(sum counts)^2 / sum(count²)`，越接近达标barcode总数表示越平坦；`largest_barcode_read_fraction` 显示最大barcode的reads占比。Top分层只作诊断，不参与投票。
-
-只有一对输入时仍保持 `single_candidate_unresolved`、`preferred_candidate=null`。程序不输出p值、匹配概率或生物学身份结论，仍需真实正确与故意错配数据校准；共享白名单、PCR和深度都可能造成系统偏差。
+只有一对输入时仍保持 `single_candidate_unresolved`、`preferred_candidate=null`。引入基于 1536² 白名单空间的 `random_baseline` 超几何随机背景零模型，计算期望交集、富集倍数与 Z-score，为单样本质控提供解释性参考。额外报告 `minimum_shared_barcodes` / `maximum_shared_barcodes`、`maximum_fold_enrichment` 和 `overlap_is_deterministic`。例如一侧占用97%的空间时，最大富集倍数只有约1.03，不能要求达到2倍；不使用固定Z值或富集倍数作错配告警。完全覆盖导致方差为0时Z-score为null/NA，单对会提示 `random_baseline_no_discrimination`。这些边界不改变cosine排名或单对无法确认的状态。
 
 ## 输出与验证
 
-终端输出配对指标 TSV（含 `expected_pair` 列），stderr 输出每个样本的配对结论摘要、阶段耗时和最慢文件，JSON 包含 `schema_version: 7`、`settings`、`samples[]`（发现的目录与 R1/R2 文件）、`cdna[]` / `oligo[]` 文库统计、`pairs[]` 配对矩阵、`rankings[]`、`pairings[]`、`timings` 和解释限制。完成全部分析后通过临时文件原子发布 JSON，**默认覆盖同名输出**；解析失败时不替换已有报告。
+终端输出配对指标 TSV（含 `expected_pair` 列及随机基准列），stderr 输出每个样本的配对结论摘要（含 baseline 及诊断标记）、阶段耗时和最慢文件，JSON 包含 `schema_version: 9`、`settings`、`samples[]`（发现的目录与 R1/R2 文件）、`cdna[]` / `oligo[]` 文库统计、`pairs[]` 配对矩阵（含 `random_baseline`）、`rankings[]`、`pairings[]`、`timings` 和解释限制。完成全部分析后通过临时文件原子发布 JSON，**默认覆盖同名输出**；解析失败时不替换已有报告。
 
 ```bash
 cargo test --locked
@@ -201,6 +198,10 @@ cargo run --release -- --input /tmp/library-pair-demo --output /tmp/library-pair
 演示生成 `SampleA`、`SampleB`、`SampleC` 三个样本目录，各 120 个完整 barcode、每个 3 条 reads；A/B 的 oligo 文件互相交换，C 正确配对。预期 A、B 为 `suspected_cross_sample_pairing`，C 为 `expected_pair_supported`。这只是实现验证，不代表真实样本的指标分布。
 
 ## 版本变化
+
+- v0.9：修复深测序单对的固定低富集阈值误报；背景新增理论上限与可行交集范围，完全饱和时明确标记无区分力，终端未定义Z-score显示NA。校验白名单规模与组合空间一致，并对全部编码验证位图与HashSet等价。保留v0.8的raw cosine主判定，其他指标作诊断。JSON schema升为9，TSV列与v0.8相同。性能实测与验证见 [`docs/optimization-v0.9.md`](docs/optimization-v0.9.md)。
+
+- v0.8：白名单查找改用 128 KiB 静态位图（Bitset）替代 `HashSet<u32>`，直接索引位图以避免哈希计算；引入 1536²（2,359,296）白名单组合空间的超几何随机背景基准（`RandomBaseline`），计算期望交集、标准差、富集倍数与 Z-score，为单样本质控提供定量参考基准；TSV 输出新增 `expected_random_shared`、`fold_enrichment`、`z_score` 三列，终端打印配对基准摘要；曾加入的固定低富集告警已在v0.9移除。JSON schema 升为 8。详见 [`docs/baseline-v0.8.md`](docs/baseline-v0.8.md)。
 
 - v0.7：候选选择仅由原始与log cosine共同决定，Jaccard和reads覆盖率改为诊断。新增丰度候选、集合候选、一致性字段和终端告警；状态改为 `abundance_agree_unvalidated` / `abundance_agree_sampled_unconfirmed` / `conflicting_abundance_metrics`。JSON schema升为7，所有配对数值计算保持不变。验证见 [`docs/decision-v0.7.md`](docs/decision-v0.7.md)。
 
