@@ -4,7 +4,6 @@
 //! FASTQ files. Only R1 files are analysed; R2 files are recorded for review.
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,17 +27,14 @@ enum ReadType {
     R2,
 }
 
-#[derive(Serialize)]
 pub struct LibraryFiles {
     pub directory: PathBuf,
     pub r1: Vec<PathBuf>,
     pub r2: Vec<PathBuf>,
 }
 
-#[derive(Serialize)]
 pub struct Sample {
     pub name: String,
-    pub directory: PathBuf,
     pub cdna: LibraryFiles,
     pub oligo: LibraryFiles,
 }
@@ -250,12 +246,7 @@ pub fn discover(roots: &[PathBuf]) -> Result<Vec<Sample>> {
                 );
             }
         }
-        samples.push(Sample {
-            name,
-            directory: dir,
-            cdna,
-            oligo,
-        });
+        samples.push(Sample { name, cdna, oligo });
     }
     Ok(samples)
 }

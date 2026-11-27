@@ -39,7 +39,8 @@ def measure(name,cdna,oligo,records):
     if r.returncode:raise RuntimeError(r.stderr)
     report=json.loads(output.read_text())
     rss=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr).group(1))
-    item={'scenario':name,'records':records,'wall_seconds':round(wall,3),'million_records_per_second':round(records/wall/1e6,3),'peak_rss_mib':round(rss/1024**2,2),'supported_barcodes_per_library':report['cdna'][0]['supported_barcodes'],'observed_barcodes_per_library':report['cdna'][0]['observed_barcodes'],'pairs':len(report['pairs'])}
+    cdna_lib=[l for l in report['libraries'] if l['role']=='cDNA'][0]
+    item={'scenario':name,'records':records,'wall_seconds':round(wall,3),'million_records_per_second':round(records/wall/1e6,3),'peak_rss_mib':round(rss/1024**2,2),'supported_barcodes_per_library':cdna_lib['supported_barcodes'],'observed_barcodes_per_library':cdna_lib['observed_barcodes'],'pairs':len(report['pairs'])}
     rows.append(item);(root/'results.json').write_text(json.dumps(rows,indent=2));print(json.dumps(item),flush=True)
 for name,barcodes,copies,compressed in [('small_plain',20000,5,False),('medium_plain',200000,5,False),('medium_gzip',200000,5,True),('large_gzip',600000,3,True),('singletons_gzip',1000000,1,True)]:
     paths=[]

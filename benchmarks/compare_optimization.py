@@ -46,10 +46,23 @@ for name, source, threads in scenarios:
                                   'rss_mib': int(re.search(r'(\d+)\s+maximum resident set size', result.stderr)[1]) / 2**20,
                                   'compare_seconds': report['timings']['compare_seconds'],
                                   'rank_seconds': report['timings']['rank_seconds']})
-        # Optimizations must preserve every numerical pair metric exactly.
-        after_pairs = [{k: pair[k] for k in before_pair}
-                       for before_pair, pair in zip(reports['before']['pairs'], reports['after']['pairs'])]
-        assert reports['before']['pairs'] == after_pairs, name
+        # Optimizations must preserve every common numerical pair metric exactly.
+        required_pair_metrics = {
+            'cdna', 'oligo', 'expected_pair', 'shared_barcodes',
+            'barcode_jaccard', 'cdna_barcode_coverage', 'oligo_barcode_coverage',
+            'cdna_read_coverage', 'oligo_read_coverage', 'count_cosine',
+            'log_count_cosine', 'sufficient_barcode_count',
+            'sufficient_shared_barcode_count', 'partial_sampling',
+        }
+        before_pairs = reports['before']['pairs']
+        after_pairs = reports['after']['pairs']
+        assert len(before_pairs) == len(after_pairs), (
+            name, f'pair count changed: {len(before_pairs)} -> {len(after_pairs)}'
+        )
+        for before_pair, after_pair in zip(before_pairs, after_pairs):
+            common = before_pair.keys() & after_pair.keys()
+            assert required_pair_metrics <= common, (name, required_pair_metrics - common)
+            assert {k: before_pair[k] for k in common} == {k: after_pair[k] for k in common}, name
     row = {'scenario': name, 'requested_threads': threads,
            'pairs': len(reports['after']['pairs']), 'runs': runs}
     for version in runs:

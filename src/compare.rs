@@ -11,8 +11,6 @@ fn fraction(n: f64, d: f64) -> Option<f64> {
 pub struct Pair {
     pub cdna: String,
     pub oligo: String,
-    pub cdna_sample: String,
-    pub oligo_sample: String,
     /// True when both libraries come from the same sample directory.
     pub expected_pair: bool,
     pub shared_barcodes: usize,
@@ -24,7 +22,6 @@ pub struct Pair {
     pub count_cosine: Option<f64>,
     pub log_count_cosine: Option<f64>,
     pub abundance_overlaps: Vec<AbundanceOverlap>,
-    pub top_barcode_overlap: Option<f64>,
     pub sufficient_barcode_count: bool,
     pub partial_sampling: bool,
     /// Quantity safeguard only, not a calibrated compatibility threshold.
@@ -165,8 +162,6 @@ pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
     Pair {
         cdna: cdna.name.clone(),
         oligo: oligo.name.clone(),
-        cdna_sample: cdna.sample.clone(),
-        oligo_sample: oligo.sample.clone(),
         expected_pair: cdna.sample == oligo.sample && cdna.role != oligo.role,
         shared_barcodes: shared,
         sufficient_shared_barcode_count: shared >= min_distinct,
@@ -196,10 +191,6 @@ pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
                 ),
             })
             .collect(),
-        top_barcode_overlap: fraction(
-            cdna.top.intersection(&oligo.top).count() as f64,
-            cdna.top.len().min(oligo.top.len()) as f64,
-        ),
         partial_sampling: cdna
             .files
             .iter()
@@ -216,15 +207,11 @@ pub struct Ranking {
     pub cdna: String,
     pub status: &'static str,
     pub eligible_candidates: Vec<String>,
-    pub metric_orders: BTreeMap<&'static str, Vec<String>>,
     pub metric_leaders: BTreeMap<&'static str, Vec<String>>,
-    pub consensus_leaders: Vec<String>,
     pub preferred_candidate: Option<String>,
-    /// Descriptive leader, including weak or sampled evidence; not confirmation.
-    pub abundance_candidate: Option<String>,
-    pub overlap_candidate: Option<String>,
-    pub log_cosine_candidate: Option<String>,
-    /// A tie containing the abundance leader is compatible (true), not unique support.
+    /// Descriptive unique count_cosine leader across >= 2 eligible candidates; not confirmation.
+    pub count_cosine_leader: Option<String>,
+    /// A tie containing the count_cosine leader is compatible (true), not unique support.
     pub overlap_agrees: Option<bool>,
     pub coverage_agrees: Option<bool>,
     pub log_cosine_agrees: Option<bool>,
@@ -239,7 +226,6 @@ pub struct Ranking {
     /// `<sample>/oligo` implied by the sample directory, when it exists.
     pub expected_candidate: Option<String>,
     pub expected_pair_assessment: &'static str,
-    pub random_baseline: Option<RandomBaseline>,
 }
 
 type Metric = (&'static str, fn(&Pair) -> f64);
@@ -250,7 +236,6 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         .filter(|p| p.cdna == cdna_name && p.sufficient_barcode_count)
         .collect();
     eligible.sort_by(|a, b| a.oligo.cmp(&b.oligo));
-    let mut orders = BTreeMap::new();
     let mut leaders = BTreeMap::new();
     let metrics: [Metric; 4] = [
         ("cdna_read_coverage", |p| {
@@ -292,7 +277,6 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
                 informative_metrics.push(name);
             }
         }
-        orders.insert(name, sorted.iter().map(|p| p.oligo.clone()).collect());
         leaders.insert(name, tied);
     }
     let ranking_basis = if eligible.len() < 2 {
@@ -304,22 +288,17 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
     };
     // Primary decision: count_cosine (raw count cosine similarity).
     // Log-count cosine, Jaccard, and read coverage are diagnostics.
-    let count_leaders = leaders["count_cosine"].clone();
-    let count_candidate =
+    let count_leaders = &leaders["count_cosine"];
+    let count_cosine_leader =
         (eligible.len() >= 2 && count_leaders.len() == 1).then(|| count_leaders[0].clone());
-    let abundance_candidate = count_candidate.clone();
-    let overlap_candidate =
-        (leaders["barcode_jaccard"].len() == 1).then(|| leaders["barcode_jaccard"][0].clone());
-    let log_cosine_candidate =
-        (leaders["log_count_cosine"].len() == 1).then(|| leaders["log_count_cosine"][0].clone());
 
-    let overlap_agrees = count_candidate
+    let overlap_agrees = count_cosine_leader
         .as_ref()
         .map(|candidate| leaders["barcode_jaccard"].contains(candidate));
-    let coverage_agrees = count_candidate
+    let coverage_agrees = count_cosine_leader
         .as_ref()
         .map(|candidate| leaders["cdna_read_coverage"].contains(candidate));
-    let log_cosine_agrees = count_candidate
+    let log_cosine_agrees = count_cosine_leader
         .as_ref()
         .map(|candidate| leaders["log_count_cosine"].contains(candidate));
 
@@ -328,10 +307,10 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         diagnostic_warnings.push("log_cosine_disagrees_with_count_cosine");
     }
     if overlap_agrees == Some(false) {
-        diagnostic_warnings.push("jaccard_disagrees_with_abundance");
+        diagnostic_warnings.push("jaccard_disagrees_with_count_cosine");
     }
     if coverage_agrees == Some(false) {
-        diagnostic_warnings.push("read_coverage_disagrees_with_abundance");
+        diagnostic_warnings.push("read_coverage_disagrees_with_count_cosine");
     }
     let single_baseline = (eligible.len() == 1)
         .then(|| eligible[0].random_baseline)
@@ -372,27 +351,13 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         (true, Some(_)) => "suspected_cross_sample_pairing",
         (true, None) => "unresolved",
     };
-    let ranking_baseline = preferred
-        .as_deref()
-        .or(abundance_candidate.as_deref())
-        .or_else(|| (eligible.len() == 1).then(|| eligible[0].oligo.as_str()))
-        .and_then(|oligo_name| {
-            eligible
-                .iter()
-                .find(|p| p.oligo == oligo_name)
-                .and_then(|p| p.random_baseline)
-        });
     Ranking {
         cdna: cdna_name.to_owned(),
         status,
         eligible_candidates: eligible.iter().map(|p| p.oligo.clone()).collect(),
-        metric_orders: orders,
         metric_leaders: leaders,
-        consensus_leaders: count_leaders,
         preferred_candidate: preferred,
-        abundance_candidate,
-        overlap_candidate,
-        log_cosine_candidate,
+        count_cosine_leader,
         overlap_agrees,
         coverage_agrees,
         log_cosine_agrees,
@@ -405,7 +370,6 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         log_count_cosine_margin,
         expected_candidate: expected_present.then_some(expected),
         expected_pair_assessment,
-        random_baseline: ranking_baseline,
     }
 }
 
@@ -423,11 +387,12 @@ mod tests {
             name: name.into(),
             sample: sample.into(),
             role,
+            directory: std::path::PathBuf::new(),
             files: vec![],
+            r2_files: vec![],
             observed_barcodes: counts.len(),
             supported_barcodes: counts.len(),
             supported_reads: counts.values().sum(),
-            top: counts.keys().copied().collect(),
             norm: (counts
                 .values()
                 .map(|&n| (n as u128) * (n as u128))
@@ -461,7 +426,7 @@ mod tests {
                 1,
             ),
         ];
-        assert_eq!(rank(&c, &ties).consensus_leaders.len(), 2);
+        assert_eq!(rank(&c, &ties).metric_leaders["count_cosine"].len(), 2);
     }
     #[test]
     fn broad_background_is_not_automatically_selected() {
@@ -491,7 +456,7 @@ mod tests {
         assert_eq!(result.coverage_agrees, Some(false));
         assert_eq!(
             result.diagnostic_warnings,
-            ["read_coverage_disagrees_with_abundance"]
+            ["read_coverage_disagrees_with_count_cosine"]
         );
         assert_eq!(result.metric_leaders["cdna_read_coverage"], ["broad"]);
         assert_eq!(result.metric_leaders["barcode_jaccard"], ["expected"]);
@@ -506,7 +471,7 @@ mod tests {
         let result = rank(&c, &pairs);
         assert_eq!(result.status, "cosine_preferred_sampled_unconfirmed");
         assert!(result.preferred_candidate.is_none());
-        assert_eq!(result.consensus_leaders, ["expected"]);
+        assert_eq!(result.metric_leaders["count_cosine"], ["expected"]);
     }
     #[test]
     fn no_overlap_and_ties_never_select_a_preferred_candidate() {
@@ -566,7 +531,7 @@ mod tests {
             let own = profile("S1/oligo", "S1", OLIGO_ROLE, &own_items);
             let pairs = [compare(&c, &own, 100), compare(&c, &wrong, 100)];
             let ranked = rank(&c, &pairs);
-            assert_eq!(ranked.consensus_leaders, ["S1/oligo"]);
+            assert_eq!(ranked.metric_leaders["count_cosine"], ["S1/oligo"]);
             if shared < 100 {
                 assert_eq!(ranked.status, "insufficient_shared_barcodes");
                 assert!(ranked.preferred_candidate.is_none());
@@ -668,10 +633,10 @@ mod tests {
             assert_eq!(ranked.expected_pair_assessment, "expected_pair_supported");
             if [14, 16, 17, 18, 20, 21].contains(&suffix) {
                 assert_eq!(ranked.overlap_agrees, Some(false));
-                assert_eq!(ranked.overlap_candidate.as_deref(), Some("deep_13/oligo"));
+                assert_eq!(ranked.metric_leaders["barcode_jaccard"], ["deep_13/oligo"]);
                 assert_eq!(
                     ranked.diagnostic_warnings,
-                    ["jaccard_disagrees_with_abundance"]
+                    ["jaccard_disagrees_with_count_cosine"]
                 );
             } else {
                 assert_eq!(ranked.overlap_agrees, Some(true));
@@ -690,7 +655,7 @@ mod tests {
         pairs[1].barcode_jaccard = Some(0.5);
         let ranked = rank(&c, &pairs);
         assert_eq!(ranked.status, "tied_candidates");
-        assert!(ranked.abundance_candidate.is_none());
+        assert!(ranked.count_cosine_leader.is_none());
         assert_eq!(ranked.overlap_agrees, None);
         assert_eq!(ranked.coverage_agrees, None);
         assert!(ranked.preferred_candidate.is_none());
@@ -698,7 +663,7 @@ mod tests {
         pairs[1].log_count_cosine = Some(0.5);
         pairs[1].barcode_jaccard = pairs[0].barcode_jaccard;
         let ranked = rank(&c, &pairs);
-        assert_eq!(ranked.overlap_candidate, None);
+        assert!(ranked.metric_leaders["barcode_jaccard"].len() > 1);
         assert_eq!(ranked.overlap_agrees, Some(true));
         assert_eq!(ranked.coverage_agrees, Some(true));
         assert!(ranked.diagnostic_warnings.is_empty());
@@ -791,8 +756,8 @@ mod tests {
 
         let o_shared = profile("o/oligo", "o", OLIGO_ROLE, &[(1, 3)]); // 1 shared barcode, expected ~0
         let pair_shared = compare(&c, &o_shared, 1);
+        assert!(pair_shared.random_baseline.is_some());
         let ranked_shared = rank(&c, &[pair_shared]);
         assert_eq!(ranked_shared.status, "single_candidate_unresolved");
-        assert!(ranked_shared.random_baseline.is_some());
     }
 }

@@ -41,14 +41,14 @@ pub struct Profile {
     pub name: String,
     pub sample: String,
     pub role: &'static str,
+    pub directory: PathBuf,
     pub files: Vec<FileStats>,
+    pub r2_files: Vec<PathBuf>,
     pub observed_barcodes: usize,
     pub supported_barcodes: usize,
     pub supported_reads: u64,
     #[serde(skip)]
     pub counts: HashMap<u64, u64>,
-    #[serde(skip)]
-    pub top: HashSet<u64>,
     #[serde(skip)]
     pub norm: f64,
     #[serde(skip)]
@@ -191,7 +191,9 @@ pub struct LibrarySpec {
     pub name: String,
     pub sample: String,
     pub role: &'static str,
+    pub directory: PathBuf,
     pub paths: Vec<PathBuf>,
+    pub r2_files: Vec<PathBuf>,
     pub layout: Layout,
 }
 
@@ -474,12 +476,13 @@ fn assemble(
         name: library.name.clone(),
         sample: library.sample.clone(),
         role: library.role,
+        directory: library.directory.clone(),
         files,
+        r2_files: library.r2_files.clone(),
         observed_barcodes,
         supported_barcodes: counts.len(),
         supported_reads,
         counts,
-        top,
         norm,
         log_weights,
         log_norm,

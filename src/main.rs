@@ -4,16 +4,16 @@ mod fastq;
 mod input;
 mod profile;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use barcode::Layout;
 use clap::Parser;
-use compare::Pair;
-use input::{discover, library_name, Sample, CDNA_ROLE, OLIGO_ROLE};
+use compare::{Pair, RandomBaseline};
+use input::{discover, library_name, CDNA_ROLE, OLIGO_ROLE};
 use profile::{
     auto_threads, build_all, FileTiming, LibrarySpec, Profile, Settings, MIN_DISTINCT_BARCODES,
 };
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -45,6 +45,9 @@ struct Args {
     /// JSON output; an existing file is overwritten atomically.
     #[arg(long)]
     output: PathBuf,
+    /// Optional TSV file for the full N x N pair metrics matrix (overwritten atomically).
+    #[arg(long, value_name = "PATH")]
+    tsv: Option<PathBuf>,
 }
 
 /// Wall-clock breakdown. Values are diagnostics only and are excluded from
@@ -64,53 +67,326 @@ struct Timings {
 }
 
 #[derive(Serialize)]
-struct Report {
-    schema_version: u32,
-    tool_version: &'static str,
-    method: &'static str,
-    whitelist_segments: usize,
-    settings: Settings,
-    limitations: Vec<&'static str>,
-    samples: Vec<Sample>,
-    cdna: Vec<Profile>,
-    oligo: Vec<Profile>,
-    pairs: Vec<Pair>,
-    rankings: Vec<compare::Ranking>,
-    pairings: Vec<Pairing>,
-    timings: Timings,
+struct Summary {
+    total_samples: usize,
+    expected_pair_supported: usize,
+    suspected_cross_sample_pairing: usize,
+    unresolved: usize,
+    expected_candidate_missing: usize,
 }
 
-/// One row per sample: the directory-implied pair versus the barcode-evidence ranking.
 #[derive(Serialize)]
-struct Pairing {
+struct Diagnostics {
+    log_cosine_agrees: Option<bool>,
+    overlap_agrees: Option<bool>,
+    coverage_agrees: Option<bool>,
+    log_count_cosine_margin: Option<f64>,
+    coverage_margin: Option<f64>,
+    warnings: Vec<&'static str>,
+}
+
+/// Consolidated per-sample pairing result and ranking details.
+#[derive(Serialize)]
+struct SampleResult {
     sample: String,
     cdna: String,
     expected_oligo: String,
     preferred_oligo: Option<String>,
     status: &'static str,
     assessment: &'static str,
-    overlap_agrees: Option<bool>,
-    coverage_agrees: Option<bool>,
-    log_cosine_agrees: Option<bool>,
-    diagnostic_warnings: Vec<&'static str>,
+    count_cosine_margin: Option<f64>,
+    count_cosine_ratio: Option<f64>,
     expected_pair_shared_barcodes: Option<usize>,
+    expected_pair_count_cosine: Option<f64>,
+    preferred_pair_shared_barcodes: Option<usize>,
+    preferred_pair_count_cosine: Option<f64>,
     best_cross_sample_oligo: Option<String>,
     best_cross_sample_shared_barcodes: Option<usize>,
-    random_baseline: Option<compare::RandomBaseline>,
+    diagnostics: Diagnostics,
+    expected_pair_baseline: Option<RandomBaseline>,
+    preferred_pair_baseline: Option<RandomBaseline>,
+    count_cosine_leader: Option<String>,
+    count_cosine_leader_baseline: Option<RandomBaseline>,
+    eligible_candidates: Vec<String>,
+    metric_leaders: BTreeMap<&'static str, Vec<String>>,
+    informative_metrics: Vec<&'static str>,
+    ranking_basis: &'static str,
 }
 
-fn format_baseline(baseline: Option<&compare::RandomBaseline>) -> String {
-    baseline.map_or_else(String::new, |b| {
-        let display = |value: Option<f64>| value.map_or("NA".to_owned(), |v| format!("{v:.3}"));
-        format!(
-            " [expected_pair_baseline: exp={:.1}, z={}, fold={}x, max_fold={:.3}x, variable={}]",
-            b.expected_shared_barcodes,
-            display(b.z_score),
-            display(b.fold_enrichment),
-            b.maximum_fold_enrichment,
-            !b.overlap_is_deterministic
-        )
-    })
+#[derive(Serialize)]
+struct Report {
+    schema_version: u32,
+    tool_version: &'static str,
+    method: &'static str,
+    whitelist_segments: usize,
+    summary: Summary,
+    results: Vec<SampleResult>,
+    libraries: Vec<Profile>,
+    pairs: Vec<Pair>,
+    timings: Timings,
+    settings: Settings,
+    limitations: Vec<&'static str>,
+}
+
+fn same_existing_file(a: &Path, b: &Path) -> Result<bool> {
+    if !a.exists() || !b.exists() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta_a = std::fs::metadata(a)?;
+        let meta_b = std::fs::metadata(b)?;
+        Ok(meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(a.canonicalize()? == b.canonicalize()?)
+    }
+}
+
+fn validate_output_path<'a>(
+    path: &'a Path,
+    label: &str,
+    input_files: &HashSet<PathBuf>,
+) -> Result<&'a Path> {
+    if path
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&last| last.is_ascii() && std::path::is_separator(char::from(last)))
+    {
+        bail!(
+            "{label} path must not end with a directory separator: {}",
+            path.display()
+        );
+    }
+    if path.is_dir() {
+        bail!("{label} path is an existing directory: {}", path.display());
+    }
+    if path.file_name().is_none() {
+        bail!("{label} path has no file name: {}", path.display());
+    }
+    if path.exists() {
+        let canonical = path.canonicalize()?;
+        if input_files.contains(&canonical) {
+            bail!("{label} must not replace an input FASTQ");
+        }
+        for input in input_files {
+            if same_existing_file(path, input)? {
+                bail!("{label} must not replace an input FASTQ");
+            }
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        bail!(
+            "{label} parent directory does not exist: {}",
+            parent.display()
+        );
+    }
+    Ok(parent)
+}
+
+fn paths_conflict(
+    out_path: &Path,
+    out_parent: &Path,
+    tsv_path: &Path,
+    tsv_parent: &Path,
+) -> Result<bool> {
+    if same_existing_file(out_path, tsv_path)? {
+        return Ok(true);
+    }
+    if out_parent.canonicalize()? != tsv_parent.canonicalize()? {
+        return Ok(false);
+    }
+    let out_name = out_path.file_name().expect("validated output path");
+    let tsv_name = tsv_path.file_name().expect("validated TSV path");
+    if out_name == tsv_name {
+        return Ok(true);
+    }
+
+    // Let the destination filesystem resolve the actual names, including
+    // Unicode equivalence. Probe in a private sibling directory.
+    let probe = tempfile::tempdir_in(out_parent)?;
+    let probe_output = probe.path().join(out_name);
+    let probe_tsv = probe.path().join(tsv_name);
+    std::fs::File::create_new(&probe_output)?;
+    same_existing_file(&probe_output, &probe_tsv)
+}
+
+fn prepare_tsv(parent: &Path, pairs: &[Pair]) -> Result<tempfile::NamedTempFile> {
+    let mut output = tempfile::NamedTempFile::new_in(parent)?;
+    writeln!(
+        output,
+        "cDNA\toligo\texpected_pair\tshared_barcodes\tcDNA_read_coverage\tbarcode_jaccard\tcount_cosine\tlog_count_cosine\tenough_barcodes\texpected_random_shared\tfold_enrichment\tz_score"
+    )?;
+    for pair in pairs {
+        let display = |v: Option<f64>| v.map(|n| format!("{n:.6}")).unwrap_or_else(|| "NA".into());
+        let (exp_rand, fold_enr, z_sc) = match &pair.random_baseline {
+            Some(b) => (
+                format!("{:.2}", b.expected_shared_barcodes),
+                b.fold_enrichment
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "NA".into()),
+                b.z_score
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "NA".into()),
+            ),
+            None => ("NA".into(), "NA".into(), "NA".into()),
+        };
+        writeln!(
+            output,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            pair.cdna,
+            pair.oligo,
+            pair.expected_pair,
+            pair.shared_barcodes,
+            display(pair.cdna_read_coverage),
+            display(pair.barcode_jaccard),
+            display(pair.count_cosine),
+            display(pair.log_count_cosine),
+            pair.sufficient_barcode_count,
+            exp_rand,
+            fold_enr,
+            z_sc,
+        )?;
+    }
+    output.flush()?;
+    output.as_file().sync_all()?;
+    Ok(output)
+}
+
+fn short_oligo(name: &str) -> &str {
+    name.strip_suffix("/oligo").unwrap_or(name)
+}
+
+fn assessment_label(assessment: &str) -> &'static str {
+    match assessment {
+        "expected_pair_supported" => "OK",
+        "suspected_cross_sample_pairing" => "SUSPECTED_MISMATCH",
+        "expected_candidate_missing" => "MISSING",
+        _ => "UNRESOLVED",
+    }
+}
+
+fn format_warnings(result: &SampleResult) -> String {
+    let mut parts = Vec::new();
+    if result.status != "cosine_preferred_unvalidated" {
+        if result.status == "single_candidate_unresolved" {
+            if let Some(b) = &result.expected_pair_baseline {
+                let fold = b
+                    .fold_enrichment
+                    .map(|v| format!("{v:.1}x"))
+                    .unwrap_or_else(|| "NA".into());
+                let z = b
+                    .z_score
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "NA".into());
+                parts.push(format!(
+                    "single_candidate_unresolved (exp={:.1}, fold={}, z={})",
+                    b.expected_shared_barcodes, fold, z
+                ));
+            } else {
+                parts.push(result.status.to_owned());
+            }
+        } else {
+            parts.push(result.status.to_owned());
+        }
+    }
+    for warning in &result.diagnostics.warnings {
+        parts.push((*warning).to_owned());
+    }
+    if parts.is_empty() {
+        "-".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn print_summary_table(report: &Report, output_path: &Path, tsv_path: Option<&Path>) {
+    if report.settings.reads_per_file > 0 {
+        println!(
+            "Note: sampled first {} reads per file (order-sensitive; unread tails not validated).",
+            report.settings.reads_per_file
+        );
+    }
+    let headers = [
+        "Sample",
+        "Assessment",
+        "Expected",
+        "Preferred",
+        "Cosine",
+        "Ratio",
+        "Warnings",
+    ];
+    let rows: Vec<[String; 7]> = report
+        .results
+        .iter()
+        .map(|r| {
+            let preferred = r.preferred_oligo.as_deref().map(short_oligo).unwrap_or("-");
+            let cosine = r
+                .preferred_pair_count_cosine
+                .or(r.expected_pair_count_cosine)
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "-".into());
+            let ratio = r
+                .count_cosine_ratio
+                .map(|v| format!("{v:.1}x"))
+                .unwrap_or_else(|| "-".into());
+            [
+                r.sample.clone(),
+                assessment_label(r.assessment).to_owned(),
+                short_oligo(&r.expected_oligo).to_owned(),
+                preferred.to_owned(),
+                cosine,
+                ratio,
+                format_warnings(r),
+            ]
+        })
+        .collect();
+
+    let mut widths = headers.map(|h| h.len());
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+
+    let format_row = |cells: [&str; 7]| -> String {
+        let mut line = String::new();
+        for i in 0..6 {
+            line.push_str(&format!("{:<width$}  ", cells[i], width = widths[i]));
+        }
+        line.push_str(cells[6]);
+        line
+    };
+
+    println!("{}", format_row(headers));
+    for row in &rows {
+        println!(
+            "{}",
+            format_row([&row[0], &row[1], &row[2], &row[3], &row[4], &row[5], &row[6]])
+        );
+    }
+    println!();
+    println!(
+        "Summary: {} sample(s) ({} ok, {} suspected mismatch, {} unresolved) | {:.2}M reads in {:.2}s ({} threads)",
+        report.summary.total_samples,
+        report.summary.expected_pair_supported,
+        report.summary.suspected_cross_sample_pairing,
+        report.summary.unresolved + report.summary.expected_candidate_missing,
+        report.timings.scanned_records as f64 / 1e6,
+        report.timings.total_seconds,
+        report.timings.threads,
+    );
+    println!("Report:  {}", output_path.display());
+    if let Some(tsv) = tsv_path {
+        println!("TSV:     {}", tsv.display());
+    }
 }
 
 fn run(args: Args) -> Result<()> {
@@ -130,41 +406,21 @@ fn run(args: Args) -> Result<()> {
         })
         .cloned()
         .collect();
-    for sample in &samples {
-        eprintln!(
-            "Sample {}: cDNA R1={} (R2 ignored={}), oligo R1={} (R2 ignored={}) [{}]",
-            sample.name,
-            sample.cdna.r1.len(),
-            sample.cdna.r2.len(),
-            sample.oligo.r1.len(),
-            sample.oligo.r2.len(),
-            sample.directory.display()
-        );
-    }
-    if args.output.exists() && input_files.contains(&args.output.canonicalize()?) {
-        bail!("output must not replace an input FASTQ");
-    }
-    let parent = args
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if !parent.is_dir() {
-        bail!(
-            "output parent directory does not exist: {}",
-            parent.display()
-        );
-    }
+    let out_parent = validate_output_path(&args.output, "output", &input_files)?;
+    let tsv_parent = match &args.tsv {
+        Some(tsv_path) => {
+            let parent = validate_output_path(tsv_path, "tsv", &input_files)?;
+            if paths_conflict(&args.output, out_parent, tsv_path, parent)? {
+                bail!("--tsv must not point to the same path as --output");
+            }
+            Some(parent)
+        }
+        None => None,
+    };
     let settings = Settings {
         reads_per_file: args.reads,
         min_support: args.min_support,
     };
-    if args.reads > 0 {
-        eprintln!(
-            "Reading only the first {} reads per FASTQ file (order-sensitive; unread tails are not validated).",
-            args.reads
-        );
-    }
     let white = barcode::whitelist()?;
     let mut libraries = Vec::with_capacity(samples.len() * 2);
     for sample in &samples {
@@ -172,14 +428,18 @@ fn run(args: Args) -> Result<()> {
             name: library_name(&sample.name, CDNA_ROLE),
             sample: sample.name.clone(),
             role: CDNA_ROLE,
+            directory: sample.cdna.directory.clone(),
             paths: sample.cdna.r1.clone(),
+            r2_files: sample.cdna.r2.clone(),
             layout: args.cdna_layout,
         });
         libraries.push(LibrarySpec {
             name: library_name(&sample.name, OLIGO_ROLE),
             sample: sample.name.clone(),
             role: OLIGO_ROLE,
+            directory: sample.oligo.directory.clone(),
             paths: sample.oligo.r1.clone(),
+            r2_files: sample.oligo.r2.clone(),
             layout: args.oligo_layout,
         });
     }
@@ -189,44 +449,50 @@ fn run(args: Args) -> Result<()> {
         bail!("--threads must be at least 1");
     }
     let threads = requested.min(file_count.max(1));
-    eprintln!("Scanning {file_count} FASTQ file(s) with {threads} worker thread(s).");
     let (profiles, build) = build_all(libraries, settings, &white, threads)?;
-    let (mut cdna, mut oligo) = (Vec::new(), Vec::new());
-    for profile in profiles {
-        if profile.role == CDNA_ROLE {
-            cdna.push(profile);
-        } else {
-            oligo.push(profile);
+    let cdna_indices: Vec<usize> = profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.role == CDNA_ROLE)
+        .map(|(i, _)| i)
+        .collect();
+    let oligo_indices: Vec<usize> = profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.role == OLIGO_ROLE)
+        .map(|(i, _)| i)
+        .collect();
+    let compare_started = Instant::now();
+    let mut pairs = Vec::with_capacity(cdna_indices.len() * oligo_indices.len());
+    for &ci in &cdna_indices {
+        let c = &profiles[ci];
+        for &oi in &oligo_indices {
+            pairs.push(compare::compare(c, &profiles[oi], MIN_DISTINCT_BARCODES));
         }
     }
-    let compare_started = Instant::now();
-    let pairs: Vec<Pair> = cdna
-        .iter()
-        .flat_map(|c| {
-            oligo
-                .iter()
-                .map(move |o| compare::compare(c, o, MIN_DISTINCT_BARCODES))
-        })
-        .collect();
     let compare_seconds = compare_started.elapsed().as_secs_f64();
     let rank_started = Instant::now();
     // Pairs are row-major: rank only the current cDNA row, not the full matrix.
-    let row = |index: usize| &pairs[index * oligo.len()..(index + 1) * oligo.len()];
-    let rankings: Vec<compare::Ranking> = cdna
+    let row = |index: usize| &pairs[index * oligo_indices.len()..(index + 1) * oligo_indices.len()];
+    let results: Vec<SampleResult> = cdna_indices
         .iter()
         .enumerate()
-        .map(|(index, c)| compare::rank(&c.name, &c.sample, row(index)))
-        .collect();
-    let pairings: Vec<Pairing> = cdna
-        .iter()
-        .zip(&rankings)
-        .enumerate()
-        .map(|(index, (c, ranking))| {
+        .map(|(index, &ci)| {
+            let c = &profiles[ci];
             let candidates = row(index);
+            let ranking = compare::rank(&c.name, &c.sample, candidates);
             let expected = library_name(&c.sample, OLIGO_ROLE);
             let expected_pair = candidates
                 .iter()
                 .find(|p| p.cdna == c.name && p.oligo == expected);
+            let preferred_pair = ranking
+                .preferred_candidate
+                .as_deref()
+                .and_then(|oligo_name| candidates.iter().find(|p| p.oligo == oligo_name));
+            let leader_pair = ranking
+                .count_cosine_leader
+                .as_deref()
+                .and_then(|oligo_name| candidates.iter().find(|p| p.oligo == oligo_name));
             let cross = candidates
                 .iter()
                 .filter(|p| {
@@ -240,28 +506,62 @@ fn run(args: Args) -> Result<()> {
                         .cmp(&b.shared_barcodes)
                         .then(b.oligo.cmp(&a.oligo))
                 });
-            Pairing {
+            SampleResult {
                 sample: c.sample.clone(),
                 cdna: c.name.clone(),
                 expected_oligo: expected,
-                preferred_oligo: ranking.preferred_candidate.clone(),
+                preferred_oligo: ranking.preferred_candidate,
                 status: ranking.status,
                 assessment: ranking.expected_pair_assessment,
-                overlap_agrees: ranking.overlap_agrees,
-                coverage_agrees: ranking.coverage_agrees,
-                log_cosine_agrees: ranking.log_cosine_agrees,
-                diagnostic_warnings: ranking.diagnostic_warnings.clone(),
+                count_cosine_margin: ranking.count_cosine_margin,
+                count_cosine_ratio: ranking.count_cosine_ratio,
                 expected_pair_shared_barcodes: expected_pair.map(|p| p.shared_barcodes),
+                expected_pair_count_cosine: expected_pair.and_then(|p| p.count_cosine),
+                preferred_pair_shared_barcodes: preferred_pair.map(|p| p.shared_barcodes),
+                preferred_pair_count_cosine: preferred_pair.and_then(|p| p.count_cosine),
                 best_cross_sample_oligo: cross.map(|p| p.oligo.clone()),
                 best_cross_sample_shared_barcodes: cross.map(|p| p.shared_barcodes),
-                random_baseline: expected_pair.and_then(|p| p.random_baseline),
+                diagnostics: Diagnostics {
+                    log_cosine_agrees: ranking.log_cosine_agrees,
+                    overlap_agrees: ranking.overlap_agrees,
+                    coverage_agrees: ranking.coverage_agrees,
+                    log_count_cosine_margin: ranking.log_count_cosine_margin,
+                    coverage_margin: ranking.coverage_margin,
+                    warnings: ranking.diagnostic_warnings,
+                },
+                expected_pair_baseline: expected_pair.and_then(|p| p.random_baseline),
+                preferred_pair_baseline: preferred_pair.and_then(|p| p.random_baseline),
+                count_cosine_leader: ranking.count_cosine_leader,
+                count_cosine_leader_baseline: leader_pair.and_then(|p| p.random_baseline),
+                eligible_candidates: ranking.eligible_candidates,
+                metric_leaders: ranking.metric_leaders,
+                informative_metrics: ranking.informative_metrics,
+                ranking_basis: ranking.ranking_basis,
             }
         })
         .collect();
+    let summary = Summary {
+        total_samples: results.len(),
+        expected_pair_supported: results
+            .iter()
+            .filter(|r| r.assessment == "expected_pair_supported")
+            .count(),
+        suspected_cross_sample_pairing: results
+            .iter()
+            .filter(|r| r.assessment == "suspected_cross_sample_pairing")
+            .count(),
+        unresolved: results
+            .iter()
+            .filter(|r| r.assessment == "unresolved")
+            .count(),
+        expected_candidate_missing: results
+            .iter()
+            .filter(|r| r.assessment == "expected_candidate_missing")
+            .count(),
+    };
     let rank_seconds = rank_started.elapsed().as_secs_f64();
-    let scanned_records: u64 = cdna
+    let scanned_records: u64 = profiles
         .iter()
-        .chain(&oligo)
         .flat_map(|library| &library.files)
         .map(|file| file.scanned_records)
         .sum();
@@ -282,10 +582,15 @@ fn run(args: Args) -> Result<()> {
         files: build.files,
     };
     let report = Report {
-        schema_version: 9,
+        schema_version: 10,
         tool_version: env!("CARGO_PKG_VERSION"),
-        method: "exact_whitelisted_CB1_CB2_v9_raw_cosine_saturation_aware_baseline",
+        method: "exact_whitelisted_CB1_CB2_v10_raw_cosine_decision",
         whitelist_segments: white.len(),
+        summary,
+        results,
+        libraries: profiles,
+        pairs,
+        timings,
         settings,
         limitations: vec![
             "Raw count cosine selects the relative candidate; log1p-count cosine, Jaccard, and read coverage are diagnostics. No calibrated same-sample decision or p-value.",
@@ -301,97 +606,36 @@ fn run(args: Args) -> Result<()> {
             "Coverage uses supported reads, not deduplicated molecules; PCR and depth can bias it.",
             "By default every R1 read is counted; --reads N stops after the first N reads per file, is order-sensitive, and leaves unread tails unvalidated.",
             "C4 standard/dark R1 only; v1HT non-dark, custom structures and C6 are unsupported.",
-            "Fixed Q20 minimum at each barcode base, exact whitelist matching, top-10000 barcodes and a 100-barcode ranking floor are built in, not configurable.",
+            "Fixed Q20 minimum at each barcode base, exact whitelist matching, fixed abundance tier cutoffs and a 100-barcode ranking floor are built in, not configurable.",
             "Exact whitelist matches only; no mismatch correction and no oligo-derived correction of cDNA.",
             "Only R1 FASTQ files are analysed; R2 files are listed but not validated as pairs.",
         ],
-        samples,
-        cdna,
-        oligo,
-        pairs,
-        rankings,
-        pairings,
-        timings,
     };
-    let mut output = tempfile::NamedTempFile::new_in(parent)?;
+    let mut output = tempfile::NamedTempFile::new_in(out_parent)?;
     serde_json::to_writer_pretty(&mut output, &report)?;
     writeln!(output)?;
+    output.flush()?;
     output.as_file().sync_all()?;
-    output.persist(&args.output)?;
-    println!("cDNA\toligo\texpected_pair\tshared_barcodes\tcDNA_read_coverage\tbarcode_jaccard\tcount_cosine\tlog_count_cosine\tenough_barcodes\texpected_random_shared\tfold_enrichment\tz_score");
-    for pair in &report.pairs {
-        let display = |v: Option<f64>| v.map(|n| format!("{n:.6}")).unwrap_or_else(|| "NA".into());
-        let (exp_rand, fold_enr, z_sc) = match &pair.random_baseline {
-            Some(b) => (
-                format!("{:.2}", b.expected_shared_barcodes),
-                b.fold_enrichment
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_else(|| "NA".into()),
-                b.z_score
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_else(|| "NA".into()),
-            ),
-            None => ("NA".into(), "NA".into(), "NA".into()),
-        };
-        println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            pair.cdna,
-            pair.oligo,
-            pair.expected_pair,
-            pair.shared_barcodes,
-            display(pair.cdna_read_coverage),
-            display(pair.barcode_jaccard),
-            display(pair.count_cosine),
-            display(pair.log_count_cosine),
-            pair.sufficient_barcode_count,
-            exp_rand,
-            fold_enr,
-            z_sc,
-        );
+    let tsv_output = match tsv_parent {
+        Some(parent) => Some(prepare_tsv(parent, &report.pairs)?),
+        None => None,
+    };
+    if let (Some(tsv_path), Some(tsv_tmp)) = (&args.tsv, tsv_output) {
+        // Recheck the resolved target after publishing the TSV, before JSON
+        // can replace it if the destination has different lookup rules.
+        tsv_tmp
+            .persist(tsv_path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("could not publish TSV: {}", tsv_path.display()))?;
+        if same_existing_file(&args.output, tsv_path)? {
+            bail!("--tsv must not point to the same path as --output");
+        }
     }
-    for pairing in &report.pairings {
-        let baseline_tag = format_baseline(pairing.random_baseline.as_ref());
-        eprintln!(
-            "Pairing {}: expected={}, preferred={}, status={}, assessment={}, log_agrees={}, overlap_agrees={}, coverage_agrees={}, warnings={}{}",
-            pairing.sample,
-            pairing.expected_oligo,
-            pairing.preferred_oligo.as_deref().unwrap_or("none"),
-            pairing.status,
-            pairing.assessment,
-            pairing.log_cosine_agrees.map_or("NA", |v| if v { "true" } else { "false" }),
-            pairing.overlap_agrees.map_or("NA", |v| if v { "true" } else { "false" }),
-            pairing.coverage_agrees.map_or("NA", |v| if v { "true" } else { "false" }),
-            if pairing.diagnostic_warnings.is_empty() { "none".to_owned() } else { pairing.diagnostic_warnings.join(",") },
-            baseline_tag,
-        );
-    }
-    eprintln!(
-        "Timings: discover={:.3}s scan={:.3}s merge={:.3}s compare={:.3}s rank={:.3}s total={:.3}s ({:.2} M records/s, {} threads)",
-        report.timings.discover_seconds,
-        report.timings.scan_wall_seconds,
-        report.timings.merge_seconds,
-        report.timings.compare_seconds,
-        report.timings.rank_seconds,
-        report.timings.total_seconds,
-        report.timings.records_per_second / 1e6,
-        report.timings.threads,
-    );
-    let mut slowest: Vec<&FileTiming> = report.timings.files.iter().collect();
-    slowest.sort_by(|a, b| b.scan_seconds.total_cmp(&a.scan_seconds));
-    for timing in slowest.iter().take(5) {
-        eprintln!(
-            "  slow file {:.3}s (detect {:.3}s, read {:.3}s) {} records: {}",
-            timing.scan_seconds,
-            timing.detect_seconds,
-            timing.read_seconds,
-            timing.scanned_records,
-            timing.path.display()
-        );
-    }
-    eprintln!(
-        "Saved {}. Results are uncalibrated rankings, not sample-identity calls.",
-        args.output.display()
-    );
+    output
+        .persist(&args.output)
+        .map_err(|error| error.error)
+        .with_context(|| format!("could not publish JSON: {}", args.output.display()))?;
+    print_summary_table(&report, &args.output, args.tsv.as_deref());
     Ok(())
 }
 
@@ -399,23 +643,5 @@ fn main() {
     if let Err(error) = run(Args::parse()) {
         eprintln!("Error: {error:#}");
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod output_tests {
-    #[test]
-    fn baseline_summary_preserves_undefined_values() {
-        let full = crate::compare::compute_random_baseline(
-            crate::compare::TOTAL_BARCODE_COMBINATIONS,
-            100,
-            100,
-        )
-        .unwrap();
-        let output = super::format_baseline(Some(&full));
-        assert!(output.contains("z=NA"));
-        assert!(output.contains("fold=1.000x"));
-        assert!(output.contains("variable=false"));
-        assert!(super::format_baseline(None).is_empty());
     }
 }

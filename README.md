@@ -1,6 +1,6 @@
 # library-pair-check
 
-用于 **DNBelab C4 多样本 cDNA / oligo 原始 R1 FASTQ** 的 barcode 指纹配对检查，Rust v0.9。
+用于 **DNBelab C4 多样本 cDNA / oligo 原始 R1 FASTQ** 的 barcode 指纹配对检查，Rust v0.10。
 
 输入沿用 `dnbc4tools_py` 的 `--fastqs` 目录约定：每个样本一个目录，里面有 `cDNA/` 与 `oligo/` 两个 FASTQ 子目录。工具自动发现所有样本，把每个样本的 cDNA 与**同一样本及其它所有样本**的 oligo 交叉比较，检查目录约定的配对是否得到 barcode 证据支持，并给出疑似跨样本错配 / 样本交换的线索。**不能据此证明同一供者、同一生物学样本或同一批细胞，也没有经过真实数据校准的自动匹配阈值。**
 
@@ -56,7 +56,7 @@ cargo build --release --locked
   --output preview.json
 ```
 
-`--reads N` 会明显加快大文件的分析，但只读前缀：对记录顺序敏感，未读尾部不做 gzip 完整性 / FASTQ 解析检查；因为没读到 EOF，数量充足且存在明确领先候选时排名状态会是 `cosine_preferred_sampled_unconfirmed`，**不填充 `preferred_candidate`**（领先者仍可在 `rankings[].consensus_leaders` 查看）。`--reads 0` 与不传该参数等价。N 也不宜太小：内置要求每个 barcode 至少 3 条 reads、每库至少 100 个达标 barcode，N 只有几百条时会出现 `insufficient_data`，一般建议 N ≥ 1000。
+`--reads N` 会明显加快大文件的分析，但只读前缀：对记录顺序敏感，未读尾部不做 gzip 完整性 / FASTQ 解析检查；因为没读到 EOF，数量充足且存在明确领先候选时排名状态会是 `cosine_preferred_sampled_unconfirmed`，**不填充 `preferred_oligo`**（领先者仍可在 `results[].metric_leaders.count_cosine` 查看）。`--reads 0` 与不传该参数等价。N 也不宜太小：内置要求每个 barcode 至少 3 条 reads、每库至少 100 个达标 barcode，N 只有几百条时会出现 `insufficient_data`，一般建议 N ≥ 1000。
 
 只有一对输入时，数量充足且有交集也会返回 `single_candidate_unresolved`；程序不会仅因唯一候选而确认配套。
 
@@ -68,6 +68,7 @@ cargo build --release --locked
 |---|---|---|
 | `--input DIR` | 必填，可重复 | 样本根目录或单个样本目录 |
 | `--output PATH` | 必填 | JSON 报告；**已存在则直接覆盖**（原子写，分析失败不会破坏旧报告） |
+| `--tsv PATH` | 可选 | 将全量 $N \times N$ 配对指标矩阵原子写入 TSV 文件 |
 | `--reads N` | `0` = 全部 | 每个 R1 FASTQ 只读前 N 条；大于 0 时顺序敏感、尾部不校验 |
 | `--threads N` | `min(CPU 核数, 文件数, 8)` | 并行扫描的 FASTQ 文件数上限；`1` 为串行 |
 | `--min-support N` | `3` | 完整 barcode 至少多少条 reads 才参与比较 |
@@ -84,7 +85,7 @@ cargo build --release --locked
 
 ## 阶段计时
 
-每次运行会在 stderr 打印一行阶段耗时摘要和最慢的 5 个文件，JSON 顶层也写入 `timings`：
+JSON 顶层写入 `timings`，终端 `stdout` 底部汇总总耗时与吞吐量（正常运行时 `stderr` 保持静默，仅在出错时输出）：
 
 | 字段 | 含义 |
 |---|---|
@@ -110,14 +111,14 @@ cargo build --release --locked
 
 目录结构给出「预期配对」：`<sample>/cDNA` ↔ `<sample>/oligo`。barcode 证据给出「实际领先候选」。二者对照形成每个样本一行：
 
-| `pairings[].assessment` | 含义 |
+| `results[].assessment` | 含义 |
 |---|---|
-| `expected_pair_supported` | 两种 cosine 有唯一共同领先的同名 oligo，且相关候选均完整扫描；仍未校准 |
+| `expected_pair_supported` | 原始 `count_cosine` 有唯一领先的同名 oligo，且相关候选均完整扫描；仍未校准 |
 | `suspected_cross_sample_pairing` | 领先候选属于别的样本，目录约定疑似错位 |
-| `unresolved` | 证据不足 / 指标冲突 / 并列 / 未完整扫描，没有唯一领先候选 |
+| `unresolved` | 证据不足 / 并列 / 未完整扫描，没有唯一领先候选 |
 | `expected_candidate_missing` | 该样本没有对应的 oligo 文库 |
 
-`pairings[]` 还记录预期配对的共有 barcode 数、跨样本候选中共有 barcode 最多者（无共有 barcode 时为空；只是计数观察，不是排名结论）。`pairs[]` 中 `expected_pair=true` 表示同一目录内的组合，并带 `cdna_sample` / `oligo_sample`；`rankings[]` 保留 `status`、`preferred_candidate`、`expected_candidate` 与 `expected_pair_assessment`。除 `abundance_agree_unvalidated` 状态外，`preferred_candidate` 一律为空。
+`results[]` 还记录预期配对与优先配对的共有 barcode 数及 `count_cosine`、跨样本候选中共有 barcode 最多者（无共有 barcode 时为空；只是计数观察，不是排名结论）、以及各自对应的 `expected_pair_baseline` / `preferred_pair_baseline`（仅在 `preferred_oligo` 非空时填充；另有描述性的 `count_cosine_leader` 与 `count_cosine_leader_baseline`）。`pairs[]` 中 `expected_pair=true` 表示同一目录内的组合。除 `cosine_preferred_unvalidated` 状态外，`preferred_oligo` 一律为空。终端汇总表中疑似错配标记为 `SUSPECTED_MISMATCH`。
 
 ## Barcode 提取与过滤
 
@@ -151,22 +152,19 @@ cargo build --release --locked
 | `count_cosine` | 两边完整 barcode read 计数向量的余弦相似度；整体倍数缩放不改变该值 |
 | `log_count_cosine` | 对达标 barcode 计数作 `ln(1+count)` 后的余弦；缺失 barcode 为 0，降低极高计数支配，但不具备深度缩放不变性 |
 | `abundance_overlaps[]` | Top 100 / 1000 / 10000 的交集除以较小集合大小；边界同分全部纳入，附实际集合大小 |
-| `top_barcode_overlap` | 两边 top barcode 交集 / 两边 top 集合大小的较小值 |
 
-Top 固定各取最多 10000 个 barcode，相同支持量按 barcode 编码排序。分母为零的指标为 JSON `null`、终端 `NA`。
+Top 固定各取最多 10000 个 barcode，相同支持量按 barcode 编码排序。分母为零的指标为 JSON `null`、TSV `NA`。
 
 ### 丰度决定候选，集合指标单独诊断
 
-只对两边各至少有 100 个达标 barcode 的组合排名；所有四个指标都保留各自的 `metric_orders` 和 `metric_leaders`。**候选选择由原始计数的 `count_cosine` 单独决定**，`log_count_cosine`、Jaccard 与 reads 覆盖率作为多尺度稳健性诊断。差值 ≤1e-12 视为并列。
+只对两边各至少有 100 个达标 barcode 的组合排名；所有四个指标都保留各自的 `metric_leaders`。**候选选择由原始计数的 `count_cosine` 单独决定**，`log_count_cosine`、Jaccard 与 reads 覆盖率作为多尺度稳健性诊断。差值 ≤1e-12 视为并列。
 
-- `cosine_preferred_unvalidated`：至少两个合格候选，`count_cosine` 有唯一领先者，其共有达标 barcode 至少 100，且所有合格候选完整扫描；填充 `preferred_candidate`，仍未校准。
+- `cosine_preferred_unvalidated`：至少两个合格候选，`count_cosine` 有唯一领先者，其共有达标 barcode 至少 100，且所有合格候选完整扫描；填充 `preferred_oligo`，仍未校准。
 - `cosine_preferred_sampled_unconfirmed`：同样有唯一领先者、共有数量达标，但存在未完整扫描的合格候选；不填充优先候选。
 - `insufficient_shared_barcodes`：唯一领先者的共有 barcode 不足 100；数量保护，不是匹配阈值。
 - `tied_candidates`、`single_candidate_unresolved`、`insufficient_data`、`no_shared_barcodes` 保留原有边界。
 
-`abundance_candidate` 是至少两个合格候选时的唯一 `count_cosine` 领先者；弱交集或抽样时仍可作为描述性线索，不能替代 `preferred_candidate`。单候选时该字段为空。`overlap_candidate` 是 Jaccard 的唯一领先者，`log_cosine_candidate` 是对数余弦的唯一领先者。
-
-`log_cosine_agrees` / `overlap_agrees` / `coverage_agrees` 表示丰度领先者是否在对应诊断指标的领先集合中。诊断指标并列且包含它时为 true，表示兼容；没有唯一领先者时为 null。诊断冲突写入 `diagnostic_warnings`：`log_cosine_disagrees_with_count_cosine` / `jaccard_disagrees_with_abundance` / `read_coverage_disagrees_with_abundance`。这些字段同时出现在 `pairings[]` 和终端摘要中，诊断指标不否决原始丰度候选。
+`diagnostics.log_cosine_agrees` / `diagnostics.overlap_agrees` / `diagnostics.coverage_agrees` 表示 `count_cosine` 领先者是否在对应诊断指标的领先集合中。诊断指标并列且包含它时为 true，表示兼容；没有唯一领先者时为 null。诊断冲突写入 `diagnostics.warnings`：`log_cosine_disagrees_with_count_cosine` / `jaccard_disagrees_with_count_cosine` / `read_coverage_disagrees_with_count_cosine`，同时在终端汇总表的 `Warnings` 列展示，诊断指标不否决原始丰度候选。
 
 `informative_metrics` 继续描述四指标中哪些能区分候选；`ranking_basis` 为 `abundance_only`、`no_discriminating_abundance_metrics` 或 `descriptive_only`。`count_cosine_margin` 为第一名与第二名差值，`count_cosine_ratio` 为相对优势倍数（$S_1 / S_2$）；`log_count_cosine_margin` 和 `coverage_margin` 仅作诊断。
 
@@ -176,7 +174,9 @@ Top 固定各取最多 10000 个 barcode，相同支持量按 barcode 编码排�
 
 ## 输出与验证
 
-终端输出配对指标 TSV（含 `expected_pair` 列及随机基准列），stderr 输出每个样本的配对结论摘要（含 baseline 及诊断标记）、阶段耗时和最慢文件，JSON 包含 `schema_version: 9`、`settings`、`samples[]`（发现的目录与 R1/R2 文件）、`cdna[]` / `oligo[]` 文库统计、`pairs[]` 配对矩阵（含 `random_baseline`）、`rankings[]`、`pairings[]`、`timings` 和解释限制。完成全部分析后通过临时文件原子发布 JSON，**默认覆盖同名输出**；解析失败时不替换已有报告。
+`stdout` 默认输出对齐的每样本配对汇总表（`Sample`、`Assessment`、`Expected`、`Preferred`、`Cosine`、`Ratio`、`Warnings`），末尾附一行总计与报告路径；正常运行时 `stderr` 保持静默，仅在出错时输出错误信息。需要全量 $N \times N$ 配对指标矩阵时，可通过 `--tsv PATH` 原子写入 TSV 文件。
+
+JSON 包含 `schema_version: 10`、`tool_version`、`method`、`whitelist_segments`、`summary`、`results[]`（合并原 `rankings[]` 与 `pairings[]`）、`libraries[]`（合并原 `samples[]`、`cdna[]` 与 `oligo[]`）、`pairs[]` 配对矩阵（含 `random_baseline`）、`timings`、`settings` 和 `limitations`。完成全部分析后通过临时文件原子发布 JSON，**默认覆盖同名输出**；解析失败时不替换已有报告。同时导出 TSV 时，两份文件先写入临时文件，再依次发布 TSV 和 JSON。若发布 TSV 失败，已有 JSON 会保留。若 TSV 已发布而 JSON 发布失败，TSV 可能已经更新。
 
 ```bash
 cargo test --locked
@@ -198,6 +198,8 @@ cargo run --release -- --input /tmp/library-pair-demo --output /tmp/library-pair
 演示生成 `SampleA`、`SampleB`、`SampleC` 三个样本目录，各 120 个完整 barcode、每个 3 条 reads；A/B 的 oligo 文件互相交换，C 正确配对。预期 A、B 为 `suspected_cross_sample_pairing`，C 为 `expected_pair_supported`。这只是实现验证，不代表真实样本的指标分布。
 
 ## 版本变化
+
+- v0.10：重构终端与 JSON 输出。正常运行时 `stderr` 保持静默（仅在致命错误时输出）；`stdout` 改为对齐的每样本配对汇总表与总计摘要；全量 $N \times N$ TSV 矩阵改为通过可选 `--tsv PATH` 导出。JSON schema 升为 10：新增顶层 `summary`，合并 `rankings[]` + `pairings[]` 为 `results[]`（区分 `expected_pair_baseline` 与 `preferred_pair_baseline`），合并 `samples[]` + `cdna[]` + `oligo[]` 为 `libraries[]`，清理 `consensus_leaders` / `abundance_candidate` / `overlap_candidate` / `log_cosine_candidate` / `metric_orders` / `top_barcode_overlap` / `cdna_sample` / `oligo_sample` 等冗余字段，统一警告命名为 `*_disagrees_with_count_cosine`，并将 `settings` 与 `limitations` 移至报告末尾。
 
 - v0.9：修复深测序单对的固定低富集阈值误报；背景新增理论上限与可行交集范围，完全饱和时明确标记无区分力，终端未定义Z-score显示NA。校验白名单规模与组合空间一致，并对全部编码验证位图与HashSet等价。保留v0.8的raw cosine主判定，其他指标作诊断。JSON schema升为9，TSV列与v0.8相同。性能实测与验证见 [`docs/optimization-v0.9.md`](docs/optimization-v0.9.md)。
 
