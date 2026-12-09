@@ -1,8 +1,10 @@
 use anyhow::{bail, Context, Result};
 use flate2::read::MultiGzDecoder;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
+
+const IO_BUF_CAPACITY: usize = 256 * 1024;
 
 pub struct Fastq {
     reader: Box<dyn BufRead>,
@@ -12,20 +14,28 @@ pub struct Fastq {
 
 impl Fastq {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut source = BufReader::new(
+        let mut source = BufReader::with_capacity(
+            IO_BUF_CAPACITY,
             File::open(path).with_context(|| format!("opening {}", path.display()))?,
         );
         let gzip = source.fill_buf()?.starts_with(&[0x1f, 0x8b]);
-        let reader: Box<dyn Read> = if gzip {
-            Box::new(MultiGzDecoder::new(source))
+        let reader: Box<dyn BufRead> = if gzip {
+            Box::new(BufReader::with_capacity(
+                IO_BUF_CAPACITY,
+                MultiGzDecoder::new(source),
+            ))
         } else {
             Box::new(source)
         };
         Ok(Self {
-            reader: Box::new(BufReader::new(reader)),
+            reader,
             record: 0,
             lines: std::array::from_fn(|_| Vec::new()),
         })
+    }
+
+    pub fn at_eof(&mut self) -> std::io::Result<bool> {
+        Ok(self.reader.fill_buf()?.is_empty())
     }
 
     pub fn next(&mut self) -> Result<Option<(&[u8], &[u8])>> {
@@ -52,7 +62,6 @@ impl Fastq {
                 self.record
             );
         }
-        self.lines[1].make_ascii_uppercase();
         let seq = &self.lines[1];
         let qual = &self.lines[3];
         if seq.is_empty()

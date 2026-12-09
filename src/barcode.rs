@@ -8,20 +8,35 @@ pub const WHITELIST_SEGMENTS: usize = 1536;
 
 /// Number of possible 10-bp encodings: 4^10 = 1,048,576.
 pub const WHITELIST_CAPACITY: usize = 1 << 20;
-const WORDS: usize = WHITELIST_CAPACITY / 64; // 16,384
 
-/// 128 KiB bitset of valid 10-bp barcode segments.
-/// Direct indexed membership lookup avoids hashing; cache behavior depends on hardware.
+const BASE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    lut[b'A' as usize] = 0;
+    lut[b'a' as usize] = 0;
+    lut[b'C' as usize] = 1;
+    lut[b'c' as usize] = 1;
+    lut[b'G' as usize] = 2;
+    lut[b'g' as usize] = 2;
+    lut[b'T' as usize] = 3;
+    lut[b't' as usize] = 3;
+    lut
+};
+
+/// 2 MiB direct-indexed lookup table mapping valid 10-bp encodings to compact
+/// indices `0..count` (`u16::MAX` marks absent entries).
 #[derive(Clone)]
 pub struct Whitelist {
-    bits: Box<[u64; WORDS]>,
+    indices: Box<[u16; WHITELIST_CAPACITY]>,
     count: usize,
 }
 
 impl Whitelist {
     pub fn new() -> Self {
         Self {
-            bits: vec![0u64; WORDS].into_boxed_slice().try_into().unwrap(),
+            indices: vec![u16::MAX; WHITELIST_CAPACITY]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             count: 0,
         }
     }
@@ -29,23 +44,26 @@ impl Whitelist {
     #[inline]
     pub fn insert(&mut self, key: u32) {
         let idx = key as usize;
-        if idx < WHITELIST_CAPACITY {
-            let word = idx >> 6;
-            let bit = idx & 63;
-            if (self.bits[word] & (1u64 << bit)) == 0 {
-                self.bits[word] |= 1u64 << bit;
-                self.count += 1;
-            }
+        if idx < WHITELIST_CAPACITY && self.indices[idx] == u16::MAX {
+            self.indices[idx] = self.count as u16;
+            self.count += 1;
         }
     }
 
     #[inline]
-    pub fn contains(&self, key: u32) -> bool {
+    pub fn index_of(&self, key: u32) -> Option<u16> {
         let idx = key as usize;
         if idx >= WHITELIST_CAPACITY {
-            return false;
+            return None;
         }
-        (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+        let slot = self.indices[idx];
+        (slot != u16::MAX).then_some(slot)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn contains(&self, key: u32) -> bool {
+        self.index_of(key).is_some()
     }
 
     #[inline]
@@ -68,43 +86,118 @@ pub enum Layout {
     Dark,
 }
 
-impl Layout {
-    pub fn offsets(self) -> (usize, usize) {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Chemistry {
+    #[default]
+    C4,
+    C6,
+}
+
+pub enum BarcodeRules {
+    C4(Whitelist),
+    C6([Whitelist; 3]),
+}
+
+impl BarcodeRules {
+    pub fn load(chemistry: Chemistry) -> Result<Self> {
+        match chemistry {
+            Chemistry::C4 => Ok(Self::C4(load_whitelist(
+                include_str!("../assets/barcode_whitelist.txt"),
+                WHITELIST_SEGMENTS,
+            )?)),
+            Chemistry::C6 => Ok(Self::C6([
+                load_whitelist(include_str!("../assets/c6_barcode_segment_1.txt"), 384)?,
+                load_whitelist(include_str!("../assets/c6_barcode_segment_2.txt"), 384)?,
+                load_whitelist(include_str!("../assets/c6_barcode_segment_3.txt"), 384)?,
+            ])),
+        }
+    }
+
+    pub fn whitelist_size_per_segment(&self) -> usize {
         match self {
-            Self::Standard => (6, 22),
-            Self::Dark => (0, 10),
-            Self::Auto => unreachable!("auto must be resolved before counting"),
+            Self::C4(white) => white.len(),
+            Self::C6(white) => white[0].len(),
+        }
+    }
+
+    /// Number of possible full-barcode combinations when small enough for a
+    /// dense flat count table (C4: 1536^2 = 2,359,296).
+    pub fn dense_capacity(&self) -> Option<usize> {
+        match self {
+            Self::C4(_) => Some(WHITELIST_SEGMENTS * WHITELIST_SEGMENTS),
+            Self::C6(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn extract(
+        &self,
+        seq: &[u8],
+        qual: &[u8],
+        layout: Layout,
+        min_quality: u8,
+    ) -> Result<u32, Rejection> {
+        match (self, layout) {
+            (Self::C4(white), Layout::Standard) => extract_segments(
+                seq,
+                qual,
+                [6, 22],
+                [white; 2],
+                WHITELIST_SEGMENTS as u32,
+                min_quality,
+            ),
+            (Self::C4(white), Layout::Dark) => extract_segments(
+                seq,
+                qual,
+                [0, 10],
+                [white; 2],
+                WHITELIST_SEGMENTS as u32,
+                min_quality,
+            ),
+            (Self::C6([a, b, c]), Layout::Standard) => {
+                extract_segments(seq, qual, [0, 13, 26], [a, b, c], 384, min_quality)
+            }
+            (Self::C6([a, b, c]), Layout::Dark) => {
+                extract_segments(seq, qual, [0, 10, 20], [a, b, c], 384, min_quality)
+            }
+            (_, Layout::Auto) => unreachable!("auto must be resolved before counting"),
         }
     }
 }
 
+#[inline]
 pub fn encode(seq: &[u8]) -> Option<u32> {
-    seq.iter().try_fold(0, |n, b| {
-        Some(
-            (n << 2)
-                | match b {
-                    b'A' => 0,
-                    b'C' => 1,
-                    b'G' => 2,
-                    b'T' => 3,
-                    _ => return None,
-                },
-        )
-    })
+    let mut n = 0u32;
+    for &b in seq {
+        let v = BASE_LUT[b as usize];
+        if v > 3 {
+            return None;
+        }
+        n = (n << 2) | u32::from(v);
+    }
+    Some(n)
 }
 
-pub fn whitelist() -> Result<Whitelist> {
-    let mut result = Whitelist::new();
-    for line in include_str!("../assets/barcode_whitelist.txt").lines() {
+fn load_whitelist(contents: &str, expected_size: usize) -> Result<Whitelist> {
+    let mut codes = Vec::with_capacity(expected_size);
+    for line in contents.lines() {
         if line.len() != 10 {
             bail!("invalid bundled whitelist length");
         }
-        let code = encode(line.as_bytes())
-            .ok_or_else(|| anyhow::anyhow!("invalid bundled whitelist sequence"))?;
-        result.insert(code);
+        codes.push(
+            encode(line.as_bytes())
+                .ok_or_else(|| anyhow::anyhow!("invalid bundled whitelist sequence"))?,
+        );
     }
-    if result.len() != WHITELIST_SEGMENTS {
-        bail!("bundled whitelist must contain {WHITELIST_SEGMENTS} distinct segments");
+    codes.sort_unstable();
+    codes.dedup();
+    if codes.len() != expected_size {
+        bail!("bundled whitelist must contain {expected_size} distinct segments");
+    }
+    let mut result = Whitelist::new();
+    for code in codes {
+        result.insert(code);
     }
     Ok(result)
 }
@@ -117,38 +210,71 @@ pub enum Rejection {
     OutsideWhitelist,
 }
 
-pub fn extract(
+// Compact u32 keys fit both C4 (<= 2.36M) and C6 (<= 56.6M), leaving high
+// u32::MAX - 3..=u32::MAX reserved for scanner rejection codes.
+#[inline]
+fn extract_segments<const N: usize>(
     seq: &[u8],
     qual: &[u8],
-    layout: Layout,
+    offsets: [usize; N],
+    whitelists: [&Whitelist; N],
+    radix: u32,
     min_quality: u8,
-    whitelist: &Whitelist,
-) -> Result<u64, Rejection> {
-    let (a, b) = layout.offsets();
-    if seq.len() < b + 10 {
+) -> Result<u32, Rejection> {
+    let end = offsets[N - 1] + 10;
+    if seq.len() < end || qual.len() < end {
         return Err(Rejection::TooShort);
     }
-    let left = encode(&seq[a..a + 10]).ok_or(Rejection::Ambiguous)?;
-    let right = encode(&seq[b..b + 10]).ok_or(Rejection::Ambiguous)?;
-    if qual[a..a + 10]
-        .iter()
-        .chain(&qual[b..b + 10])
-        .any(|q| q - 33 < min_quality)
-    {
-        return Err(Rejection::LowQuality);
+    let mut segments = [0; N];
+    for (&offset, segment) in offsets.iter().zip(&mut segments) {
+        *segment = encode(&seq[offset..offset + 10]).ok_or(Rejection::Ambiguous)?;
     }
-    if !whitelist.contains(left) || !whitelist.contains(right) {
-        return Err(Rejection::OutsideWhitelist);
+    for offset in offsets {
+        if qual[offset..offset + 10]
+            .iter()
+            .any(|&q| q < min_quality + 33)
+        {
+            return Err(Rejection::LowQuality);
+        }
     }
-    Ok(((left as u64) << 20) | right as u64)
+    let mut key = 0u32;
+    for (segment, whitelist) in segments.into_iter().zip(whitelists) {
+        let idx = whitelist
+            .index_of(segment)
+            .ok_or(Rejection::OutsideWhitelist)?;
+        key = key * radix + u32::from(idx);
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c6_whitelist_loads_with_crlf_line_endings() -> Result<()> {
+        for contents in [
+            include_str!("../assets/c6_barcode_segment_1.txt"),
+            include_str!("../assets/c6_barcode_segment_2.txt"),
+            include_str!("../assets/c6_barcode_segment_3.txt"),
+        ] {
+            let crlf = contents.lines().collect::<Vec<_>>().join("\r\n") + "\r\n";
+            let whitelist = load_whitelist(&crlf, 384)?;
+            assert_eq!(whitelist.len(), 384);
+            for line in contents.lines() {
+                assert!(whitelist
+                    .index_of(encode(line.as_bytes()).unwrap())
+                    .is_some());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn bitset_matches_reference_for_the_entire_encoding_space() -> anyhow::Result<()> {
-        let white = whitelist()?;
+        let BarcodeRules::C4(white) = BarcodeRules::load(Chemistry::C4)? else {
+            unreachable!()
+        };
         let reference: std::collections::HashSet<_> =
             include_str!("../assets/barcode_whitelist.txt")
                 .lines()
@@ -157,6 +283,7 @@ mod tests {
         assert_eq!(white.len(), WHITELIST_SEGMENTS);
         for key in 0..WHITELIST_CAPACITY as u32 {
             assert_eq!(white.contains(key), reference.contains(&key));
+            assert_eq!(white.index_of(key).is_some(), reference.contains(&key));
         }
         assert!(!white.contains(WHITELIST_CAPACITY as u32));
         assert!(!white.contains(u32::MAX));
@@ -172,33 +299,30 @@ mod tests {
 
     #[test]
     fn layouts_agree_and_quality_and_n_are_rejected() -> anyhow::Result<()> {
-        let white = whitelist()?;
+        let rules = BarcodeRules::load(Chemistry::C4)?;
         let left = "TAACAGCCAA";
         let right = "CTAAGAGTCC";
         let dark = format!("{left}{right}");
         let standard = format!("TCTGCG{left}CCTTCC{right}");
         assert_eq!(
-            extract(dark.as_bytes(), &[b'I'; 20], Layout::Dark, 20, &white),
-            extract(
-                standard.as_bytes(),
-                &[b'I'; 32],
-                Layout::Standard,
-                20,
-                &white
-            )
+            rules.extract(dark.as_bytes(), &[b'I'; 20], Layout::Dark, 20),
+            rules.extract(standard.as_bytes(), &[b'I'; 32], Layout::Standard, 20)
         );
         assert_eq!(
-            extract(dark.as_bytes(), &[b'!'; 20], Layout::Dark, 20, &white),
+            rules.extract(
+                dark.to_ascii_lowercase().as_bytes(),
+                &[b'I'; 20],
+                Layout::Dark,
+                20
+            ),
+            rules.extract(dark.as_bytes(), &[b'I'; 20], Layout::Dark, 20)
+        );
+        assert_eq!(
+            rules.extract(dark.as_bytes(), &[b'!'; 20], Layout::Dark, 20),
             Err(Rejection::LowQuality)
         );
         assert_eq!(
-            extract(
-                b"NAACAGCCAACTAAGAGTCC",
-                &[b'I'; 20],
-                Layout::Dark,
-                20,
-                &white
-            ),
+            rules.extract(b"NAACAGCCAACTAAGAGTCC", &[b'I'; 20], Layout::Dark, 20),
             Err(Rejection::Ambiguous)
         );
         Ok(())

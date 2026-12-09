@@ -1,5 +1,5 @@
 use crate::input::{library_name, OLIGO_ROLE};
-use crate::profile::Profile;
+use crate::profile::{log_weight, CountTable, Profile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,6 +15,8 @@ pub struct Pair {
     pub expected_pair: bool,
     pub shared_barcodes: usize,
     pub barcode_jaccard: Option<f64>,
+    #[serde(default)]
+    pub top_barcode_jaccard: Option<f64>,
     pub cdna_barcode_coverage: Option<f64>,
     pub oligo_barcode_coverage: Option<f64>,
     pub cdna_read_coverage: Option<f64>,
@@ -28,6 +30,25 @@ pub struct Pair {
     pub sufficient_shared_barcode_count: bool,
     #[serde(default)]
     pub random_baseline: Option<RandomBaseline>,
+}
+
+impl Pair {
+    /// Top-K (10,000) barcode Jaccard when abundance tiers are present,
+    /// falling back to full-set `barcode_jaccard` for synthetic/tierless inputs.
+    pub fn effective_top_jaccard(&self) -> Option<f64> {
+        if self.top_barcode_jaccard.is_some() {
+            return self.top_barcode_jaccard;
+        }
+        if let Some(a) = self
+            .abundance_overlaps
+            .iter()
+            .find(|a| a.requested_top == crate::profile::TOP_BARCODES)
+        {
+            let union = (a.cdna_barcodes + a.oligo_barcodes).saturating_sub(a.shared_barcodes);
+            return fraction(a.shared_barcodes as f64, union as f64);
+        }
+        self.barcode_jaccard
+    }
 }
 
 pub const TOTAL_BARCODE_COMBINATIONS: usize =
@@ -96,7 +117,7 @@ pub struct AbundanceOverlap {
     pub overlap: Option<f64>,
 }
 
-pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
+pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize, c4_baseline: bool) -> Pair {
     let mut shared = 0;
     let mut log_dot = 0u128;
     let mut tier_shared = vec![0; cdna.abundance_tiers.len()];
@@ -110,44 +131,67 @@ pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
         })
         .map(|(index, (c, o))| (index, c.minimum_count, o.minimum_count))
         .collect();
-    let uniform_log_weights = if cdna.log_weights.len() == 1 && oligo.log_weights.len() == 1 {
-        Some((
-            *cdna.log_weights.values().next().unwrap(),
-            *oligo.log_weights.values().next().unwrap(),
-        ))
-    } else {
-        None
+    let uniform_log_weights = match (cdna.uniform_count, oligo.uniform_count) {
+        (Some(l), Some(r)) => Some((log_weight(l), log_weight(r))),
+        _ => None,
     };
     let (mut cdna_reads, mut oligo_reads, mut dot) = (0u64, 0u64, 0u128);
-    let cdna_is_smaller = cdna.counts.len() <= oligo.counts.len();
-    let (small, large) = if cdna_is_smaller {
-        (&cdna.counts, &oligo.counts)
-    } else {
-        (&oligo.counts, &cdna.counts)
-    };
-    for (key, &value) in small {
-        if let Some(&other) = large.get(key) {
-            let (left, right) = if cdna_is_smaller {
-                (value, other)
-            } else {
-                (other, value)
-            };
-            shared += 1;
-            cdna_reads += left;
-            oligo_reads += right;
-            dot += left as u128 * right as u128;
-            if uniform_log_weights.is_none() {
-                log_dot += cdna.log_weights[&left] as u128 * oligo.log_weights[&right] as u128;
+    let mut accumulate_pair = |left: u32, right: u32| {
+        shared += 1;
+        cdna_reads += u64::from(left);
+        oligo_reads += u64::from(right);
+        dot += u128::from(left) * u128::from(right);
+        if uniform_log_weights.is_none() {
+            log_dot += u128::from(log_weight(left)) * u128::from(log_weight(right));
+        }
+        for &(index, minimum_left, minimum_right) in &tier_filters {
+            if u64::from(left) >= minimum_left && u64::from(right) >= minimum_right {
+                tier_shared[index] += 1;
             }
-            for &(index, minimum_left, minimum_right) in &tier_filters {
-                if left >= minimum_left && right >= minimum_right {
-                    tier_shared[index] += 1;
+        }
+    };
+    match (&cdna.counts, &oligo.counts) {
+        (CountTable::Dense { counts: a, .. }, CountTable::Dense { counts: b, .. }) => {
+            for (&left, &right) in a.iter().zip(b.iter()) {
+                if left > 0 && right > 0 {
+                    accumulate_pair(left, right);
+                }
+            }
+        }
+        (CountTable::Sparse(s), CountTable::Dense { counts: d, .. }) => {
+            for (&key, &left) in s {
+                let right = d[key as usize];
+                if right > 0 {
+                    accumulate_pair(left, right);
+                }
+            }
+        }
+        (CountTable::Dense { counts: d, .. }, CountTable::Sparse(s)) => {
+            for (&key, &right) in s {
+                let left = d[key as usize];
+                if left > 0 {
+                    accumulate_pair(left, right);
+                }
+            }
+        }
+        (CountTable::Sparse(a), CountTable::Sparse(b)) => {
+            if a.len() <= b.len() {
+                for (key, &left) in a {
+                    if let Some(&right) = b.get(key) {
+                        accumulate_pair(left, right);
+                    }
+                }
+            } else {
+                for (key, &right) in b {
+                    if let Some(&left) = a.get(key) {
+                        accumulate_pair(left, right);
+                    }
                 }
             }
         }
     }
     if let Some((left, right)) = uniform_log_weights {
-        log_dot = shared as u128 * left as u128 * right as u128;
+        log_dot = shared as u128 * u128::from(left) * u128::from(right);
     }
     for (index, (c, o)) in cdna
         .abundance_tiers
@@ -159,38 +203,49 @@ pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
             tier_shared[index] = shared;
         }
     }
+    let barcode_jaccard = fraction(
+        shared as f64,
+        (cdna.counts.len() + oligo.counts.len() - shared) as f64,
+    );
+    let abundance_overlaps: Vec<AbundanceOverlap> = cdna
+        .abundance_tiers
+        .iter()
+        .zip(&oligo.abundance_tiers)
+        .enumerate()
+        .map(|(i, (c, o))| AbundanceOverlap {
+            requested_top: c.requested_top,
+            cdna_barcodes: c.included_barcodes,
+            oligo_barcodes: o.included_barcodes,
+            shared_barcodes: tier_shared[i],
+            overlap: fraction(
+                tier_shared[i] as f64,
+                c.included_barcodes.min(o.included_barcodes) as f64,
+            ),
+        })
+        .collect();
+    let top_barcode_jaccard = abundance_overlaps
+        .iter()
+        .find(|a| a.requested_top == crate::profile::TOP_BARCODES)
+        .and_then(|a| {
+            let union = (a.cdna_barcodes + a.oligo_barcodes).saturating_sub(a.shared_barcodes);
+            fraction(a.shared_barcodes as f64, union as f64)
+        })
+        .or(barcode_jaccard);
     Pair {
         cdna: cdna.name.clone(),
         oligo: oligo.name.clone(),
         expected_pair: cdna.sample == oligo.sample && cdna.role != oligo.role,
         shared_barcodes: shared,
         sufficient_shared_barcode_count: shared >= min_distinct,
-        barcode_jaccard: fraction(
-            shared as f64,
-            (cdna.counts.len() + oligo.counts.len() - shared) as f64,
-        ),
+        barcode_jaccard,
+        top_barcode_jaccard,
         cdna_barcode_coverage: fraction(shared as f64, cdna.counts.len() as f64),
         oligo_barcode_coverage: fraction(shared as f64, oligo.counts.len() as f64),
         cdna_read_coverage: fraction(cdna_reads as f64, cdna.supported_reads as f64),
         oligo_read_coverage: fraction(oligo_reads as f64, oligo.supported_reads as f64),
         count_cosine: fraction(dot as f64, cdna.norm * oligo.norm),
         log_count_cosine: fraction(log_dot as f64, cdna.log_norm * oligo.log_norm),
-        abundance_overlaps: cdna
-            .abundance_tiers
-            .iter()
-            .zip(&oligo.abundance_tiers)
-            .enumerate()
-            .map(|(i, (c, o))| AbundanceOverlap {
-                requested_top: c.requested_top,
-                cdna_barcodes: c.included_barcodes,
-                oligo_barcodes: o.included_barcodes,
-                shared_barcodes: tier_shared[i],
-                overlap: fraction(
-                    tier_shared[i] as f64,
-                    c.included_barcodes.min(o.included_barcodes) as f64,
-                ),
-            })
-            .collect(),
+        abundance_overlaps,
         partial_sampling: cdna
             .files
             .iter()
@@ -198,7 +253,11 @@ pub fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
             .any(|f| !f.input_fully_scanned),
         sufficient_barcode_count: cdna.counts.len() >= min_distinct
             && oligo.counts.len() >= min_distinct,
-        random_baseline: compute_random_baseline(cdna.counts.len(), oligo.counts.len(), shared),
+        random_baseline: if c4_baseline {
+            compute_random_baseline(cdna.counts.len(), oligo.counts.len(), shared)
+        } else {
+            None
+        },
     }
 }
 
@@ -241,7 +300,9 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         ("cdna_read_coverage", |p| {
             p.cdna_read_coverage.unwrap_or(0.0)
         }),
-        ("barcode_jaccard", |p| p.barcode_jaccard.unwrap_or(0.0)),
+        ("top_barcode_jaccard", |p| {
+            p.effective_top_jaccard().unwrap_or(0.0)
+        }),
         ("count_cosine", |p| p.count_cosine.unwrap_or(0.0)),
         ("log_count_cosine", |p| p.log_count_cosine.unwrap_or(0.0)),
     ];
@@ -294,7 +355,7 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
 
     let overlap_agrees = count_cosine_leader
         .as_ref()
-        .map(|candidate| leaders["barcode_jaccard"].contains(candidate));
+        .map(|candidate| leaders["top_barcode_jaccard"].contains(candidate));
     let coverage_agrees = count_cosine_leader
         .as_ref()
         .map(|candidate| leaders["cdna_read_coverage"].contains(candidate));
@@ -307,7 +368,7 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
         diagnostic_warnings.push("log_cosine_disagrees_with_count_cosine");
     }
     if overlap_agrees == Some(false) {
-        diagnostic_warnings.push("jaccard_disagrees_with_count_cosine");
+        diagnostic_warnings.push("top_jaccard_disagrees_with_count_cosine");
     }
     if coverage_agrees == Some(false) {
         diagnostic_warnings.push("read_coverage_disagrees_with_count_cosine");
@@ -377,33 +438,82 @@ pub fn rank(cdna_name: &str, sample: &str, pairs: &[Pair]) -> Ranking {
 mod tests {
     use super::*;
     use crate::input::CDNA_ROLE;
-    use std::collections::HashMap;
+    use crate::profile::FastMap;
+    fn compare(cdna: &Profile, oligo: &Profile, min_distinct: usize) -> Pair {
+        super::compare(cdna, oligo, min_distinct, true)
+    }
+
     fn rank(cdna: &Profile, pairs: &[Pair]) -> Ranking {
         super::rank(&cdna.name, &cdna.sample, pairs)
     }
     fn profile(name: &str, sample: &str, role: &'static str, items: &[(u64, u64)]) -> Profile {
-        let counts: HashMap<_, _> = items.iter().copied().collect();
+        let map: FastMap<u32, u32> = items.iter().map(|&(k, v)| (k as u32, v as u32)).collect();
+        let supported_reads = map.values().map(|&v| u64::from(v)).sum();
+        let norm = (map
+            .values()
+            .map(|&n| u128::from(n) * u128::from(n))
+            .sum::<u128>() as f64)
+            .sqrt();
+        let mut first = None;
+        let mut uniform = true;
+        for &v in map.values() {
+            match first {
+                None => first = Some(v),
+                Some(f) if f != v => uniform = false,
+                _ => {}
+            }
+        }
+        let counts = CountTable::Sparse(map);
+        let log_norm = crate::profile::log_norm_for(&counts);
         Profile {
             name: name.into(),
             sample: sample.into(),
             role,
             directory: std::path::PathBuf::new(),
             files: vec![],
+            r1_files: None,
             r2_files: vec![],
             observed_barcodes: counts.len(),
             supported_barcodes: counts.len(),
-            supported_reads: counts.values().sum(),
-            norm: (counts
-                .values()
-                .map(|&n| (n as u128) * (n as u128))
-                .sum::<u128>() as f64)
-                .sqrt(),
-            log_norm: crate::profile::log_summary(&counts).1,
-            log_weights: crate::profile::log_summary(&counts).0,
+            supported_reads,
+            norm,
+            log_norm,
+            uniform_count: if uniform { first } else { None },
             abundance_tiers: vec![],
             count_effective_barcodes: None,
             largest_barcode_read_fraction: None,
             counts,
+        }
+    }
+
+    #[test]
+    fn dense_and_sparse_compare_produce_identical_pairs() {
+        let items_c = [(1, 100), (2, 10), (5, 7), (9, 3)];
+        let items_o = [(1, 20), (2, 50), (5, 1), (12, 8)];
+        let to_dense = |mut p: Profile, cap: usize| {
+            let mut dense = vec![0u32; cap];
+            let mut nz = 0;
+            p.counts.for_each(|k, v| {
+                dense[k as usize] = v;
+                nz += 1;
+            });
+            p.counts = CountTable::Dense {
+                counts: dense,
+                non_zero: nz,
+            };
+            p
+        };
+        let cs = profile("c/cDNA", "c", CDNA_ROLE, &items_c);
+        let os = profile("o/oligo", "o", OLIGO_ROLE, &items_o);
+        let cd = to_dense(profile("c/cDNA", "c", CDNA_ROLE, &items_c), 32);
+        let od = to_dense(profile("o/oligo", "o", OLIGO_ROLE, &items_o), 32);
+        let base = serde_json::to_value(compare(&cs, &os, 1)).unwrap();
+        for pair in [
+            compare(&cs, &od, 1),
+            compare(&cd, &os, 1),
+            compare(&cd, &od, 1),
+        ] {
+            assert_eq!(serde_json::to_value(pair).unwrap(), base);
         }
     }
     #[test]
@@ -459,7 +569,7 @@ mod tests {
             ["read_coverage_disagrees_with_count_cosine"]
         );
         assert_eq!(result.metric_leaders["cdna_read_coverage"], ["broad"]);
-        assert_eq!(result.metric_leaders["barcode_jaccard"], ["expected"]);
+        assert_eq!(result.metric_leaders["top_barcode_jaccard"], ["expected"]);
     }
     #[test]
     fn partial_sampling_does_not_confirm_preference_even_when_metrics_agree() {
@@ -631,18 +741,27 @@ mod tests {
             assert!(ranked.count_cosine_ratio.unwrap() > 3.0);
             assert_eq!(ranked.coverage_agrees, Some(true));
             assert_eq!(ranked.expected_pair_assessment, "expected_pair_supported");
-            if [14, 16, 17, 18, 20, 21].contains(&suffix) {
-                assert_eq!(ranked.overlap_agrees, Some(false));
-                assert_eq!(ranked.metric_leaders["barcode_jaccard"], ["deep_13/oligo"]);
-                assert_eq!(
-                    ranked.diagnostic_warnings,
-                    ["jaccard_disagrees_with_count_cosine"]
-                );
-            } else {
-                assert_eq!(ranked.overlap_agrees, Some(true));
-                assert!(ranked.diagnostic_warnings.is_empty());
-            }
+            assert_eq!(ranked.overlap_agrees, Some(true));
+            assert_eq!(ranked.metric_leaders["top_barcode_jaccard"], [expected]);
+            assert!(ranked.diagnostic_warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn top_jaccard_disagreement_warns_without_vetoing_cosine() {
+        let c = profile("S/cDNA", "S", CDNA_ROLE, &[(1, 100), (2, 10)]);
+        let a = profile("S/oligo", "S", OLIGO_ROLE, &[(1, 100), (2, 1)]);
+        let b = profile("B/oligo", "B", OLIGO_ROLE, &[(1, 10), (2, 100)]);
+        let mut pairs = [compare(&c, &a, 1), compare(&c, &b, 1)];
+        pairs[0].top_barcode_jaccard = Some(0.05);
+        pairs[1].top_barcode_jaccard = Some(0.50);
+        let ranked = rank(&c, &pairs);
+        assert_eq!(ranked.preferred_candidate.as_deref(), Some("S/oligo"));
+        assert_eq!(ranked.overlap_agrees, Some(false));
+        assert_eq!(
+            ranked.diagnostic_warnings,
+            ["top_jaccard_disagrees_with_count_cosine"]
+        );
     }
 
     #[test]
@@ -652,7 +771,7 @@ mod tests {
         let b = profile("B/oligo", "B", OLIGO_ROLE, &[(1, 3), (2, 3)]);
         let mut pairs = [compare(&c, &a, 1), compare(&c, &b, 1)];
         // Isolate ranking behavior: only the diagnostic values disagree.
-        pairs[1].barcode_jaccard = Some(0.5);
+        pairs[1].top_barcode_jaccard = Some(0.5);
         let ranked = rank(&c, &pairs);
         assert_eq!(ranked.status, "tied_candidates");
         assert!(ranked.count_cosine_leader.is_none());
@@ -661,9 +780,9 @@ mod tests {
         assert!(ranked.preferred_candidate.is_none());
         pairs[1].count_cosine = Some(0.5);
         pairs[1].log_count_cosine = Some(0.5);
-        pairs[1].barcode_jaccard = pairs[0].barcode_jaccard;
+        pairs[1].top_barcode_jaccard = pairs[0].top_barcode_jaccard;
         let ranked = rank(&c, &pairs);
-        assert!(ranked.metric_leaders["barcode_jaccard"].len() > 1);
+        assert!(ranked.metric_leaders["top_barcode_jaccard"].len() > 1);
         assert_eq!(ranked.overlap_agrees, Some(true));
         assert_eq!(ranked.coverage_agrees, Some(true));
         assert!(ranked.diagnostic_warnings.is_empty());

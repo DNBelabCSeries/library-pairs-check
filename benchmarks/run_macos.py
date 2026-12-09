@@ -32,12 +32,12 @@ def measure(name,cdna,oligo,records):
         for idx,path in enumerate(paths):
             suffix='.fq.gz' if path.name.endswith('.gz') else '.fq'
             os.link(path,target/f'L{idx+1:03d}_R1_001{suffix}')
-    output=root/(name+'.json')
+    output=root/(name+'_out')
     args=['/usr/bin/time','-l',binary,'--input',str(base),'--threads','1','--output',str(output)]
     t=time.perf_counter();r=subprocess.run(args,capture_output=True,text=True);wall=time.perf_counter()-t
     (root/(name+'.stderr')).write_text(r.stderr)
     if r.returncode:raise RuntimeError(r.stderr)
-    report=json.loads(output.read_text())
+    report=json.loads((output/'report.json').read_text())
     rss=int(re.search(r'(\d+)\s+maximum resident set size',r.stderr).group(1))
     cdna_lib=[l for l in report['libraries'] if l['role']=='cDNA'][0]
     item={'scenario':name,'records':records,'wall_seconds':round(wall,3),'million_records_per_second':round(records/wall/1e6,3),'peak_rss_mib':round(rss/1024**2,2),'supported_barcodes_per_library':cdna_lib['supported_barcodes'],'observed_barcodes_per_library':cdna_lib['observed_barcodes'],'pairs':len(report['pairs'])}

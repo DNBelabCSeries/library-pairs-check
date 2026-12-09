@@ -34,13 +34,14 @@ for name, source, threads in scenarios:
     for repeat in range(3):
         reports = {}
         for version in (['before', 'after'] if repeat % 2 == 0 else ['after', 'before']):
-            output = work / f'{name}-{threads}-{version}.json'
+            output = work / f'{name}-{threads}-{version}'
             start = time.perf_counter()
             result = subprocess.run(['/usr/bin/time', '-l', str(getattr(args, version).resolve()),
                                      '--input', str(source), '--threads', str(threads),
                                      '--output', str(output)], capture_output=True, text=True, check=True)
             elapsed = time.perf_counter() - start
-            report = json.loads(output.read_text())
+            report_file = output / 'report.json' if output.is_dir() else output
+            report = json.loads(report_file.read_text())
             reports[version] = report
             runs[version].append({'wall_seconds': elapsed,
                                   'rss_mib': int(re.search(r'(\d+)\s+maximum resident set size', result.stderr)[1]) / 2**20,

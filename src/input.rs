@@ -1,7 +1,7 @@
 //! Sample-directory discovery following the dnbc4tools_py `--fastqs` layout.
 //!
 //! Each sample directory owns `cDNA/` and `oligo/` subdirectories with R1/R2
-//! FASTQ files. Only R1 files are analysed; R2 files are recorded for review.
+//! FASTQ files. The selected physical mate is analysed.
 
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
@@ -22,7 +22,7 @@ pub fn library_name(sample: &str, role: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadType {
+pub enum ReadType {
     R1,
     R2,
 }
@@ -104,7 +104,7 @@ fn find_library_dir(sample_dir: &Path, aliases: &[&str], label: &str) -> Result<
     );
 }
 
-fn collect_library(dir: &Path, label: &str) -> Result<LibraryFiles> {
+fn collect_library(dir: &Path, label: &str, selected: ReadType) -> Result<LibraryFiles> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
         let entry = entry?;
@@ -163,11 +163,10 @@ fn collect_library(dir: &Path, label: &str) -> Result<LibraryFiles> {
             dir.display()
         );
     }
-    if r1.is_empty() {
+    if (selected == ReadType::R1 && r1.is_empty()) || (selected == ReadType::R2 && r2.is_empty()) {
         bail!(
-            "no R1 FASTQ found in {label} directory {} ({} R2 file(s), which are not analysed)",
-            dir.display(),
-            r2.len()
+            "no {selected:?} FASTQ found in {label} directory {}",
+            dir.display()
         );
     }
     Ok(LibraryFiles {
@@ -179,7 +178,7 @@ fn collect_library(dir: &Path, label: &str) -> Result<LibraryFiles> {
 
 /// Resolve input roots into samples. A root is either one sample directory or a
 /// directory whose immediate children are sample directories.
-pub fn discover(roots: &[PathBuf]) -> Result<Vec<Sample>> {
+pub fn discover(roots: &[PathBuf], selected: ReadType) -> Result<Vec<Sample>> {
     let mut sample_dirs: Vec<(String, PathBuf)> = Vec::new();
     for root in roots {
         let root = root
@@ -206,7 +205,7 @@ pub fn discover(roots: &[PathBuf]) -> Result<Vec<Sample>> {
         children.sort();
         if children.is_empty() {
             bail!(
-                "no sample directories under {}; expected <root>/<sample>/{{cDNA,oligo}}/<..._R1_...>.fastq[.gz]",
+                "no sample directories under {}; expected <root>/<sample>/{{cDNA,oligo}}/<..._{selected:?}_...>.fastq[.gz]",
                 root.display()
             );
         }
@@ -230,8 +229,8 @@ pub fn discover(roots: &[PathBuf]) -> Result<Vec<Sample>> {
         }
         let cdna_dir = find_library_dir(&dir, &CDNA_DIRS, CDNA_ROLE)?;
         let oligo_dir = find_library_dir(&dir, &OLIGO_DIRS, OLIGO_ROLE)?;
-        let cdna = collect_library(&cdna_dir, CDNA_ROLE)?;
-        let oligo = collect_library(&oligo_dir, OLIGO_ROLE)?;
+        let cdna = collect_library(&cdna_dir, CDNA_ROLE, selected)?;
+        let oligo = collect_library(&oligo_dir, OLIGO_ROLE, selected)?;
         for file in cdna
             .r1
             .iter()
